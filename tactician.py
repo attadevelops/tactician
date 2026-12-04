@@ -1012,6 +1012,7 @@ class Prompter:
         run(["pkill", "-x", "Textream"])  # a running Textream keeps the settings it started with
         for k, v in self.settings.items():
             run(["defaults", "write", TEXTREAM, k, {str: "-string", int: "-int", float: "-float"}[type(v)], str(v)])
+        self.show("Tactician ready")  # the overlay is up, and any Textream dialog shows, before the call starts
         threading.Thread(target=self.watch, args=(session,), daemon=True).start()
 
     def watch(self, session):  # once a second, so a reply that adds and retires items is one change on screen
@@ -1020,8 +1021,9 @@ class Prompter:
             time.sleep(1)
 
     def show(self, text):
-        if text == self.shown:
-            return
+        if text == self.shown or (not text and not self.closed):
+            return  # nothing new to say: the last line stays up (2026-12-04 interview: a closed overlay read as broken,
+            # and every relaunch brought Textream's update prompt back); only close() takes the overlay down
         self.shown = text
         if text:  # starts Textream when it is not running; a new text replaces the one showing
             self.run(["open", "-g", "textream://read?text=" + urllib.parse.quote(text)])
@@ -1030,6 +1032,7 @@ class Prompter:
 
     def close(self):
         self.closed = True
+        self.shown = None  # so the empty text below always closes the overlay
         self.show("")
         for k in self.settings:  # import merges, so our keys go first and the saved ones come back as they were
             self.run(["defaults", "delete", TEXTREAM, k], capture_output=True)
@@ -1037,6 +1040,8 @@ class Prompter:
 
 
 # ---------------------------------------------------------------- Claude session
+MAX_REPLY_TOKENS = 8000  # thinking counts against it too; wrap-ups and packets fit well under it
+
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
     def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False):
@@ -1093,8 +1098,11 @@ class Session:
         self.pending = []  # the user's [WRONG] marks, sent with the next slice
         self.items_log = open(LOG_DIR / (name + ".items.jsonl"), "w")  # every board event, for the page and the evals
         self.cond = threading.Condition()  # wakes the page's event stream; its (reentrant) lock guards self.items across threads
+        # A reply is a few hundred tokens of JSON; on 2026-12-04 one reply degenerated into ~128k lines of "..." and the
+        # board went silent for ten minutes of a job interview. The cap bounds a runaway to about a minute.
+        env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS)}
         self.p = subprocess.Popen(cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=self.stderr, text=True, bufsize=1)
+                                  stderr=self.stderr, text=True, bufsize=1, env=env)
         self.lock = threading.Lock()
         threading.Thread(target=self._reader, daemon=True).start()
 

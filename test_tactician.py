@@ -386,7 +386,7 @@ assert "{user}" not in la.CHAT_PROMPT.replace("{user}", "Alex") and "—" not in
 print("zoom chat ok")
 
 # the prompter shows the loudest say item, the newest among equals, never a note; a new text replaces the one showing,
-# the same text is not sent twice, and nothing to say closes Textream
+# the same text is not sent twice, nothing to say keeps the last line up, and close() takes the overlay down
 s.ended = False
 s.items = {"s1": {"pane": "say", "lines": ["old"], "importance": 2, "born": 1},
            "s2": {"pane": "say", "lines": ["new", "one"], "importance": 2, "born": 2},
@@ -395,9 +395,11 @@ s.items = {"s1": {"pane": "say", "lines": ["old"], "importance": 2, "born": 1},
 assert la.prompter_text(s) == "new one"
 s.items["s4"] = {"pane": "say", "lines": ["CAREFUL: March, not April"], "importance": 3, "born": 0}
 assert la.prompter_text(s) == "CAREFUL: March, not April"
-ran = []; p = la.Prompter.__new__(la.Prompter); p.shown, p.run = "", lambda cmd, **k: ran.append(cmd)
+ran = []; p = la.Prompter.__new__(la.Prompter); p.shown, p.run, p.closed, p.settings, p.saved = "", lambda cmd, **k: ran.append(cmd), False, {}, b""
 p.show("a b"); p.show("a b"); p.show("")
-assert ran == [["open", "-g", "textream://read?text=a%20b"], ["pkill", "-x", "Textream"]], ran
+assert ran == [["open", "-g", "textream://read?text=a%20b"]], ran
+p.close()
+assert ran[1] == ["pkill", "-x", "Textream"], ran
 s.ended = True; assert la.prompter_text(s) == ""
 assert isinstance(la.builtin_display(), (int, type(None)))
 print("prompter ok")
