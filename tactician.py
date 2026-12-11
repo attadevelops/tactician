@@ -1042,9 +1042,24 @@ class Prompter:
 # ---------------------------------------------------------------- Claude session
 MAX_REPLY_TOKENS = 8000  # thinking counts against it too; wrap-ups and packets fit well under it
 
+def provider_env(provider, model):
+    """Environment for the claude process. openrouter: the same Claude Code, pointed at OpenRouter's Anthropic-compatible
+    endpoint, with every alias (sonnet, opus, haiku, subagents) mapped to the one OpenRouter model id."""
+    if provider != "openrouter":
+        return {}
+    keyfile = Path(os.environ.get("TACTICIAN_OPENROUTER_ENV", Path.home() / "secrets/openrouter-tactician.env"))
+    m = re.search(r"OPENROUTER_API_KEY=[\"']?([^\s\"']+)", keyfile.read_text() if keyfile.exists() else "")
+    key = os.environ.get("OPENROUTER_API_KEY") or (m and m.group(1))
+    if not key:
+        sys.exit(f"--provider openrouter needs OPENROUTER_API_KEY in the environment or in {keyfile}")
+    return {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": "",
+            "ANTHROPIC_MODEL": model, "ANTHROPIC_SMALL_FAST_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+            "CLAUDE_CODE_SUBAGENT_MODEL": model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
-    def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False):
+    def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False, provider="anthropic"):
         if not CLAUDE_BIN:
             sys.exit("claude binary not found")
         context, add_dirs, brief = load_context(project)
@@ -1100,7 +1115,7 @@ class Session:
         self.cond = threading.Condition()  # wakes the page's event stream; its (reentrant) lock guards self.items across threads
         # A reply is a few hundred tokens of JSON; on 2026-12-04 one reply degenerated into ~128k lines of "..." and the
         # board went silent for ten minutes of a job interview. The cap bounds a runaway to about a minute.
-        env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS)}
+        env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS), **provider_env(provider, model)}
         self.p = subprocess.Popen(cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=self.stderr, text=True, bufsize=1, env=env)
         self.lock = threading.Lock()
@@ -1517,6 +1532,8 @@ def main():
     ap.add_argument("--probe", action="store_true", help="tail Muesli only, print lag, no Claude")
     ap.add_argument("--model", default="sonnet")
     ap.add_argument("--effort", default="medium")
+    ap.add_argument("--provider", choices=["anthropic", "openrouter"], default="anthropic",
+                    help="openrouter: --model is an OpenRouter model id (e.g. deepseek/deepseek-v4.1-flash); key from ~/secrets/openrouter-tactician.env")
     ap.add_argument("--poll", type=float, default=POLL_S, help="seconds between transcript batches")
     ap.add_argument("--show-transcript", action="store_true", help="echo transcript lines in the console")
     ap.add_argument("--with", dest="participants", metavar="NAMES", help='who is on the call, e.g. "Sam (manager, not technical), Pat (tech lead)"')
@@ -1596,7 +1613,7 @@ def main():
     opts = {k: v for k, v in vars(a).items() if k != "project" and v not in (None, False)}
     log.write(f"# {name}\nproject: {project}\nstarted: {datetime.now().isoformat(timespec='seconds')}\n"
               + (f"meeting: {m['id']} at {start}\n" if m else "") + f"args: {json.dumps(opts)}\n\n")
-    session = Session(project, a.model, a.effort, name, log, a.show_transcript, before=start[:10] if a.replay else None,
+    session = Session(project, a.model, a.effort, name, log, a.show_transcript, provider=a.provider, before=start[:10] if a.replay else None,
                       pinned=pinned, chat=a.zoom_chat or bool(a.chat_replay))  # a replay's brief stops before the call it replays
     session.title = preset.get("label") or f"{project.name} call"  # the Muesli recording's title when Tactician starts it
     chat = ChatFeed() if a.zoom_chat and not a.replay else None

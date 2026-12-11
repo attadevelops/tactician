@@ -167,6 +167,14 @@ The `tactician-review` skill (`skills/tactician-review/`, link it into `~/.claud
 collects your verdicts into an eval file, folds repeated failures into the prompt behind a judged replay, and runs the
 tenant's post-call steps.
 
+## Other models (OpenRouter)
+
+`tactician <project> --provider openrouter --model <openrouter model id>` runs the same Claude Code session against
+OpenRouter's Anthropic-compatible endpoint, every alias mapped to that one model. The key comes from `OPENROUTER_API_KEY`
+or `~/secrets/openrouter-tactician.env` (`TACTICIAN_OPENROUTER_ENV` overrides the path). Pick a model whose catalog entry
+lists `tools`; the cost the board shows is Claude Code's estimate and is wrong for non-Anthropic models, so read
+OpenRouter's Activity page instead. Everything the call sees (transcript, screen, project files) goes to OpenRouter.
+
 ## Evals
 
 - `python3 evals/judge.py ~/.tactician/logs/<run>.md [--eval FILE] [--model sonnet] [--dry-run]`: one headless Claude
