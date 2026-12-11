@@ -208,6 +208,15 @@ transcript older than two minutes (an earlier call). Last Wrap-up and Review Las
 - Quality gate: the LLM judge on replays; prompt rules are principles, project facts live in the digest.
 - Post-call: action packets per lane; agents triage and propose, and implement only on your go.
 
+## Subscription balance (balance/)
+
+Not part of the call: it rides along because every Mac already updates from this repo. Claude and Codex each have a
+weekly limit, and Claude is also drawn by machines and bots that cannot see it. `balance/usage.py` reads both (Claude
+from the status line's `rate_limits`, Codex from `codex app-server`), and a hook puts one `[usage]` line with a Route
+on every prompt; `balance/ROUTING.md`, imported into `~/.claude/CLAUDE.md`, says what each Route means (default:
+Codex first). Install and every update wire it (`python3 balance/usage.py install`, safe to repeat; it backs up
+`settings.json` once as `settings.json.bak-usage`). `python3 balance/usage.py` prints a fresh read.
+
 ## Licence and terms
 
 MIT (see `LICENSE`). No warranty: Tactician's lines are suggestions from a language model and can be wrong; you decide

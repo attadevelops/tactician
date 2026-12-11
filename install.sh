@@ -17,6 +17,7 @@ touch "$T/denylist" "$T/blocked-roots"                       # terms and private
 mkdir -p "$HOME/.local/bin" "$HOME/.claude/skills"
 ln -sfn "$C/tactician.py" "$HOME/.local/bin/tactician"
 for s in "$C"/skills/*/; do ln -sfn "${s%/}" "$HOME/.claude/skills/$(basename "$s")"; done  # every skill, so a release can add one
+python3 "$C/balance/usage.py" install || echo "Could not wire the subscription balance: run python3 $C/balance/usage.py install"
 P=$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null || true)
 if [ -n "$P" ]; then
   printf '#!/bin/bash\n# <bitbar.title>Tactician</bitbar.title>\n# The plugin lives in the tactician checkout; this file only runs it.\nexec "%s/menubar/tactician.5s.sh"\n' "$C" > "$P/tactician.5s.sh"
