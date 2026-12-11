@@ -16,6 +16,7 @@ DATA = Path.home() / ".claude" / "usage"
 CLAUDE_F, CODEX_F = DATA / "claude.json", DATA / "codex.json"
 WEEK = 7 * 86400
 CODEX_TTL = 900  # ponytail: re-ask Codex every 15 min; its number moves slowly
+STALE = 86400  # a reading older than a day counts as missing, so a broken source falls back instead of steering on old numbers
 BIAS = 20  # Claude is also drawn by machines and bots that never see this line, so Codex takes work until it is clearly the more stretched one
 
 
@@ -84,8 +85,8 @@ def codex(block):
 
 
 def state(d, now):
-    """(used %, elapsed % of the week) with a passed reset counting as a fresh week."""
-    if not d:
+    """(used %, elapsed % of the week) with a passed reset counting as a fresh week; None if missing or stale."""
+    if not d or now - d["seen"] > STALE:
         return None
     if now >= d["resets_at"]:
         return 0.0, 0.0
@@ -111,7 +112,7 @@ def line():
     r, low = route(cl, cx)
     def part(name, s, d):
         if not s:
-            return f"{name} 7d ?"
+            return f"{name} 7d stale (read {int((now - d['seen']) / 3600)}h ago)" if d else f"{name} 7d ?"
         age = f", read {int((now - d['seen']) / 3600)}h ago" if now - d["seen"] > 3 * 3600 else ""
         return f"{name} 7d {s[0]:.0f}% used at {s[1]:.0f}% of the week{age}"
     tail = " CLAUDE LOW: no Claude subagents, delegate even mid-size work to Codex." if low and r != "CLAUDE" else ""
@@ -157,6 +158,7 @@ def selftest():
     now = 1_000_000
     assert state({"used": 50, "resets_at": now - 1, "seen": now}, now) == (0.0, 0.0)
     assert state({"used": 50, "resets_at": now + WEEK // 2, "seen": now}, now) == (50, 50.0)
+    assert state({"used": 50, "resets_at": now + WEEK // 2, "seen": now - STALE - 1}, now) is None  # stale = unknown
     print("selftest ok")
 
 

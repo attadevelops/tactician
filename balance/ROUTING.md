@@ -19,6 +19,6 @@ read). Follow its Route:
 - **NORMAL**: Codex is the stretched one; use the usual order (local models, Codex, Sonnet or Haiku subagents,
   the strongest model last).
 - **CLAUDE**: Codex is nearly spent this week; keep work on Claude, and pin cheap models on subagents.
-- **CLAUDE-ONLY**: no Codex reading on this machine; usual order, and tell the user once if Codex should be set up.
+- **CLAUDE-ONLY**: no Codex reading on this machine, or the last one is over a day old (a reading that old counts as missing); usual order, and tell the user once if Codex should be set up or has stopped answering.
 
 Never spend Codex rate-limit reset credits, purchased credits or paid overage on your own; those are the user's call.
