@@ -156,6 +156,8 @@
   #model-picker :is(select, input, button) { max-width: 100%; font: inherit; color: var(--white); background: var(--field-2); border: 1px solid var(--spent); border-radius: .3em; padding: .15em .4em; }
   #model-picker select { max-width: min(100%, 12em); }
   #model-current { color: var(--dim); overflow-wrap: anywhere; }
+  #model-spend { color: var(--dim); white-space: nowrap; }
+  #model-spend:empty { display: none; }
   #model-status { color: var(--amber); overflow-wrap: anywhere; }
   #model-status:empty { display: none; }
   #clock {
@@ -414,6 +416,7 @@
       <h2>Say</h2>
       <form id="model-picker" hidden>
         <span id="model-current"></span>
+        <span id="model-spend" title="OpenRouter spend"></span>
         <select id="model-select" aria-label="Switch model" disabled></select>
         <span id="model-custom" hidden><input id="model-id" aria-label="OpenRouter model ID" placeholder="OpenRouter model ID" maxlength="250" autocomplete="off" spellcheck="false"> <button type="submit">Switch</button></span>
         <span id="model-status" role="status"></span>
@@ -453,7 +456,7 @@
   const verdictBtns = [$('#done'), $('#wrong')];
   const TOKEN = '__TACTICIAN_TOKEN__';   // tactician.py writes the run's token here; POST /ask refuses a request without it
   const modelPicker = $('#model-picker'), modelSelect = $('#model-select'), modelCustom = $('#model-custom'), modelId = $('#model-id');
-  const modelCurrent = $('#model-current'), modelStatus = $('#model-status');
+  const modelCurrent = $('#model-current'), modelSpend = $('#model-spend'), modelStatus = $('#model-status');
 
   const FOLD_MS = 3000;       // a done say item keeps its check and one-line fold this long, then fades
   const SILENCE_MS = 60000;   // no event for this long: no signal
@@ -536,6 +539,7 @@
     modelState = e;
     modelPicker.hidden = false;
     modelCurrent.textContent = e.model + ' · ' + e.provider + (e.available ? '' : ' (unavailable)');
+    modelSpend.textContent = e.spend || '';
     modelStatus.textContent = e.switching ? 'Switching to ' + e.switching + '…' : e.error || '';
     const disabled = !modelsReady || !!e.switching || rec === 'ended' || rec === 'done';
     modelSelect.disabled = modelId.disabled = modelPicker.querySelector('button').disabled = disabled;

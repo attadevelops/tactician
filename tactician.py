@@ -36,6 +36,8 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from functools import cache
 from pathlib import Path
 
 MUESLI_DB = Path.home() / "Library/Application Support/Muesli/muesli.db"
@@ -1220,9 +1222,57 @@ def openrouter_usage(key):
         req = urllib.request.Request("https://openrouter.ai/api/v1/key")
         req.add_unredirected_header("Authorization", f"Bearer {key}")
         with urllib.request.urlopen(req, timeout=10) as r:
-            return float(json.load(r)["data"]["usage"])
+            usage = float(json.load(r)["data"]["usage"])
+            return usage if 0 <= usage < float("inf") else None
     except Exception:
         return None
+
+
+OPENROUTER_POLL_S = 30
+OPENROUTER_TOKEN_PRICES = (
+    ("input_tokens", "prompt"), ("output_tokens", "completion"),
+    ("cache_read_input_tokens", "input_cache_read"), ("cache_creation_input_tokens", "input_cache_write"),
+)
+
+
+@cache
+def openrouter_pricing():
+    try:
+        with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=10) as r:
+            return {m["id"]: m["pricing"] for m in json.load(r)["data"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def openrouter_prices(model):
+    pricing = openrouter_pricing().get(model)
+    if isinstance(pricing, dict):
+        try:
+            rates = tuple(Decimal(pricing[key]) if pricing.get(key) is not None else None
+                          for _, key in OPENROUTER_TOKEN_PRICES)
+            if None not in rates[:2] and all(r is None or (r.is_finite() and r >= 0) for r in rates):
+                return rates
+        except (InvalidOperation, TypeError, ValueError):
+            pass
+    for entry in model_shortlist("openrouter"):
+        if entry["id"] == model:
+            match = re.search(r"\$(\d+(?:\.\d+)?)\s*/\s*\$(\d+(?:\.\d+)?)", entry["note"])
+            if match:
+                prompt, completion = (Decimal(price) / 1_000_000 for price in match.groups())
+                # shortcut: notes price all input at the prompt rate, use catalog rates for cache-specific pricing.
+                return prompt, completion, prompt, prompt
+    return None
+
+
+def openrouter_turn_cost(usage, prices):
+    if not isinstance(usage, dict) or not usage or prices is None:
+        return None
+    tokens = [usage.get(key, 0) for key, _ in OPENROUTER_TOKEN_PRICES]
+    if any(type(n) is not int or n < 0 for n in tokens):
+        return None
+    if any(n and price is None for n, price in zip(tokens, prices)):
+        return None
+    return sum(n * price for n, price in zip(tokens, prices) if n)
 
 
 @dataclass
@@ -1260,6 +1310,7 @@ class Child:
     control_model: str = None
     control_message: dict = None
     reader: threading.Thread = None
+    prices: tuple = None
 
 
 @dataclass
@@ -1332,6 +1383,11 @@ class Session:
         self.input_seq = 0
         self.call_context = ""
         self.openrouter_key = self.openrouter_start = None
+        self.openrouter_estimate = Decimal(0)
+        self.openrouter_actual = None
+        self.openrouter_unpriced = False
+        self.openrouter_used = False
+        self.openrouter_poller = None
         try:
             self.active = self._start(provider, model, overrides)
         except OSError as e:
@@ -1380,7 +1436,8 @@ class Session:
         # board went silent for ten minutes of a job interview. The cap bounds a runaway to about a minute.
         env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS),
                **overrides}
-        first_key = overrides.get("ANTHROPIC_AUTH_TOKEN") if not self.openrouter_key else None
+        prices = openrouter_prices(model) if provider == "openrouter" else None
+        first_key = overrides["ANTHROPIC_AUTH_TOKEN"] if provider == "openrouter" and self.openrouter_key is None else None
         start = openrouter_usage(first_key) if first_key else None
         with self.cond:
             if change and change.cancelled:
@@ -1394,11 +1451,14 @@ class Session:
         with self.cond:
             if first_key:
                 self.openrouter_key, self.openrouter_start = first_key, start
-        return Child(p, provider, model)
+        return Child(p, provider, model, prices=prices)
 
     def _watch(self, child):
         if not self.ended:
             self.children.append(child)
+            if child.provider == "openrouter" and self.openrouter_start is not None and self.openrouter_poller is None:
+                self.openrouter_poller = threading.Thread(target=self._poll_openrouter, daemon=True)
+                self.openrouter_poller.start()
         child.reader = threading.Thread(target=self._reader, args=(child,), daemon=True)
         child.reader.start()
         threading.Thread(target=self._writer, args=(child,), daemon=True).start()
@@ -1424,7 +1484,8 @@ class Session:
                 self._model_event(provider, model, True)
                 return True
             try:
-                overrides = provider_env(provider, model)
+                overrides = (openrouter_env(model, self.openrouter_key)
+                             if provider == "openrouter" and self.openrouter_key else provider_env(provider, model))
             except SystemExit:
                 self._model_event(old.provider, old.model, available, error="OpenRouter needs an API key")
                 return True
@@ -1543,7 +1604,41 @@ class Session:
     def _model_event(self, provider, model, available, **extra):
         with self.cond:
             self.model_status = {"provider": provider, "model": model, "available": available, **extra}
+            if self.openrouter_used:  # spent money stays on the board after a switch back to a subscription model
+                self.model_status["spend"] = self._openrouter_spend()
             self.event("model", self.model_status)
+
+    def _openrouter_spend(self):
+        if self.openrouter_actual is not None and self.openrouter_actual >= self.openrouter_estimate:
+            return f"${self.openrouter_actual:.3f}"
+        return "?" if self.openrouter_unpriced else f"~${self.openrouter_estimate:.3f}"
+
+    def _openrouter_spend_event(self):
+        if self.openrouter_used:
+            spend = self._openrouter_spend()
+            if spend != self.model_status.get("spend"):
+                self.model_status = {**self.model_status, "spend": spend}
+                self.event("model", self.model_status)
+
+    def _poll_openrouter(self):
+        def stopped():
+            return self.ended  # keep polling after leaving OpenRouter: the key's spend lags about a minute
+
+        while True:
+            with self.cond:
+                if self.cond.wait_for(stopped, OPENROUTER_POLL_S):
+                    self.openrouter_poller = None
+                    return
+            usage = openrouter_usage(self.openrouter_key)
+            with self.cond:
+                if usage is None or stopped():
+                    continue
+                actual = Decimal(str(usage)) - Decimal(str(self.openrouter_start))
+                if ((self.openrouter_used or actual > 0) and actual >= self.openrouter_estimate
+                        and (self.openrouter_actual is None or actual >= self.openrouter_actual)):
+                    self.openrouter_actual = actual
+                    self.openrouter_used = True
+                    self._openrouter_spend_event()
 
     def _stop_child(self, child, timeout):
         with self.cond:
@@ -1669,7 +1764,16 @@ class Session:
                     self.out(c("2", f"{now()}   ⋯ {b['name']} {str(hint)[:90]}"))
         elif t == "result":
             child.turns += 1
-            child.cost = d.get("total_cost_usd") or child.cost  # the CLI reports a running total per process
+            if child.provider == "openrouter":
+                cost = openrouter_turn_cost(d.get("usage"), child.prices)
+                self.openrouter_used = True
+                if cost is None:
+                    self.openrouter_unpriced = True
+                else:
+                    self.openrouter_estimate += cost
+                self._openrouter_spend_event()
+            else:
+                child.cost = d.get("total_cost_usd") or child.cost  # the CLI reports a running total per process
             if active and d.get("permission_denials"):
                 names = ", ".join(x.get("tool_name", "?") for x in d["permission_denials"])
                 self.out(c("2", f"{now()}   denied: {names}"))
@@ -2104,6 +2208,7 @@ class Session:
         with self.cond:
             self.ended = True
             self._cancel_switch()
+            self.cond.notify_all()
             child = self.active
             self.cond.wait_for(lambda: not self.collecting)
         if wrapup:
@@ -2124,9 +2229,9 @@ class Session:
         costs = []
         if any(child.provider == "openrouter" for child in children):
             usage = openrouter_usage(self.openrouter_key)
-            estimate = sum(child.cost for child in children if child.provider == "openrouter")
+            estimate = "?" if self.openrouter_unpriced else f"${self.openrouter_estimate:.3f}"
             costs.append(f"OpenRouter ${usage - self.openrouter_start:.3f} (usage can lag about a minute)"
-                         if usage is not None and self.openrouter_start is not None else f"OpenRouter est. ${estimate:.3f}")
+                         if usage is not None and self.openrouter_start is not None else f"OpenRouter est. {estimate}")
         if any(child.provider == "anthropic" for child in children):
             estimate = sum(child.cost for child in children if child.provider == "anthropic")
             costs.append(f"est. ${estimate:.3f}")

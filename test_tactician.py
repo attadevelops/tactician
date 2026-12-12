@@ -143,6 +143,21 @@ with patch("urllib.request.urlopen", return_value=BytesIO(b'{"data": {"usage": 1
 with patch("urllib.request.urlopen", side_effect=TimeoutError):
     assert la.openrouter_usage("test-key") is None
 
+with patch("urllib.request.urlopen", return_value=BytesIO(b'''{"data":[{"id":"test/model","pricing":{
+    "prompt":"0.000003","completion":"0.000015","input_cache_read":"0.0000003","input_cache_write":"0.00000375"
+}}]}''')) as fetch:
+    prices = la.openrouter_prices("test/model")
+    tokens = dict(input_tokens=1000, output_tokens=400, cache_read_input_tokens=5000, cache_creation_input_tokens=400)
+    assert la.openrouter_turn_cost(tokens, prices) == la.Decimal("0.012")
+    assert la.openrouter_prices("test/model") == prices
+    fetch.assert_called_once_with("https://openrouter.ai/api/v1/models", timeout=10)
+la.openrouter_pricing.cache_clear()
+with patch("urllib.request.urlopen", side_effect=TimeoutError):
+    fallback = la.openrouter_prices("google/gemini-4-neon")
+    assert la.openrouter_turn_cost(dict(input_tokens=1000, output_tokens=600), fallback) == la.Decimal("0.012")
+    assert la.openrouter_prices("unknown/model") is None
+la.openrouter_pricing.cache_clear()
+
 # audio: the mic hearing the speakers is dropped, the user's own words are kept, a dead Others track is noticed
 row = lambda t, who, text: {"timestamp_label": t, "speaker": who, "text": text}
 e = la.Echo()
@@ -296,6 +311,7 @@ s3.active.reader = threading.Thread(); s3.active.reader.start()
 s3.stderr.close = s3.items_log.close = lambda: None
 s3.archive, s3.header, s3.cwd = la.MEETINGS_DIR / "rv" / "2026-10-19-1130.md", "# call", tmp
 s3.openrouter_key, s3.openrouter_start = "test-key", 1.0
+s3.openrouter_estimate, s3.openrouter_unpriced = la.Decimal(0), False
 s3._ask_after = lambda msg, *a: "## general\n1. do y" if msg.startswith("[PACKETS]") else "Flagged: x"
 la.time.sleep, sleep = (lambda *_: None), la.time.sleep
 with patch.object(la, "openrouter_usage", return_value=1.25):
@@ -398,6 +414,7 @@ def spawn(*args, **kw):
 
 
 with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \
+        patch.object(la, "openrouter_pricing", return_value={}), \
         patch.object(la.subprocess, "Popen", side_effect=spawn), patch.object(la, "openrouter_usage", side_effect=[1., 1.25]) as usage:
     la.LOG_DIR.mkdir(exist_ok=True)
     session = la.Session(tmp / "proj", "sonnet", "medium", "test-picker", FakeOut(), False, before="2026-12-11")
@@ -412,6 +429,7 @@ with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la
     p.emit(type="control_response", response={"subtype": "success", "request_id": request["request_id"]})
     joined(t)
     assert session.active.p is p and session.model_status["model"] == "opus" and p.poll() is None
+    assert all("spend" not in e for e in session.events if e["kind"] == "model")
     with patch.object(la, "SWITCH_TIMEOUT", 0.05):
         t = switch(session, "anthropic", "haiku")
         request = p.input.get(timeout=2)
@@ -461,6 +479,7 @@ with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la
     p.final_cost = 0.06
     good.result('{"note":[{"lines":["Replacement caught up"]}]}', cost=0.05)
     joined(t)
+    assert session.model_status["spend"] == "?"
     replay = good.message()
     assert la.format_batch(rows[2:]) in replay and late_wrong in replay and wrong not in replay
     good.result(cost=0.055)
@@ -483,12 +502,58 @@ with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la
     last.emit(type="system", subtype="init", session_id="new-session")
     last.result(cost=0.02)
     joined(t)
-    assert last.input.empty()
+    assert last.input.empty() and session.model_status.get("spend")  # spent money stays visible after leaving OpenRouter
     with patch.object(la.time, "sleep"):
         session.finish(wrapup=False)
     assert [c.args for c in usage.call_args_list] == [("test-key",), ("test-key",)]
     assert " done: 10 turns, OpenRouter $0.250 (usage can lag about a minute), est. $0.080; resume with: cd " in session.log.lines[-1], session.log.lines[-1]
     assert session.log.lines[-1].endswith(" && claude --resume new-session\n")
+
+# A Claude-first run meters the OpenRouter handoff turn and shares its estimate with a reconnecting board.
+poll_reads, poll_values = Queue(), Queue()
+
+def key_usage(key):
+    assert key == "test-key"
+    if threading.current_thread() is not session.openrouter_poller:
+        return None if session.ended else 1.0
+    poll_reads.put(None)
+    return poll_values.get(timeout=2)
+
+with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \
+        patch.object(la.subprocess, "Popen", side_effect=spawn), patch.object(la, "openrouter_prices", return_value=prices), \
+        patch.object(la, "openrouter_usage", side_effect=key_usage), patch.object(la, "OPENROUTER_POLL_S", 0.01):
+    session = la.Session(tmp / "proj", "sonnet", "medium", "test-spend", FakeOut(), False, before="2026-12-11")
+    started.get(timeout=2)
+    assert "spend" not in session.model_status
+    t = switch(session, "openrouter", "test/model")
+    metered = started.get(timeout=2)
+    assert metered.message().startswith("[HANDOFF]")
+    metered.emit(type="result", usage=tokens, total_cost_usd=99)
+    joined(t)
+    assert (session.openrouter_key, session.openrouter_start) == ("test-key", 1.0)
+    assert session.model_status["spend"] == "~$0.012"
+
+    poll_reads.get(timeout=2)
+    for usage, expected in [(1.008, "~$0.012"), (1.012, "$0.012"), (1.019, "$0.019"), (1.014, "$0.019")]:
+        poll_values.put(usage)
+        poll_reads.get(timeout=2)  # the poller has applied the preceding response
+        assert session.model_status["spend"] == expected
+    with patch.object(la.BoardHandler, "session", session), urllib.request.urlopen(url + "events", timeout=2) as stream:
+        snapshot = next(json.loads(line[6:]) for line in stream if line.startswith(b"data: ") and b'"kind": "model"' in line)
+        assert snapshot["seq"] == 0 and snapshot["spend"] == "$0.019"
+
+    session.ask("test")
+    assert metered.message().startswith("[USER] test")
+    metered.emit(type="result", usage=tokens, total_cost_usd=100)
+    with session.cond:
+        assert session.cond.wait_for(lambda: session.model_status["spend"] == "~$0.024", timeout=2)
+    poller = session.openrouter_poller
+    with patch.object(la.time, "sleep"):
+        session.finish(wrapup=False)
+    poll_values.put(1.100)  # an in-flight reply after finish must leave the final board state alone
+    joined(poller)
+    assert session.model_status["spend"] == "~$0.024"
+    assert "OpenRouter est. $0.024" in session.log.lines[-1]
 
 # A real stdio subprocess checks the Codex handshake, discovery and sequential turn protocol.
 codex = tmp / "codex-fake"
@@ -594,6 +659,7 @@ with patch.object(la, "CODEX_BIN", str(codex)), patch.dict(os.environ, {
             session._enqueue(la.Turn("[SCREEN] Example", image=b"jpeg"))
             assert session.cond.wait_for(lambda: not session.active.queue, timeout=2)
         assert session.active.turns == 2 and session.items["s2"]["lines"] == ["Codex turn 2"]
+        assert all("spend" not in e for e in session.events if e["kind"] == "model") and "spend" not in session.model_status
         session.finish(wrapup=False)
         assert "done: 2 turns, Codex subscription;" in session.log.lines[-1] and "$" not in session.log.lines[-1]
         assert "codex resume" in session.log.lines[-1]
@@ -640,6 +706,7 @@ with patch.object(la, "CODEX_BIN", str(codex)), patch.dict(os.environ, {
 
 # Cancellation also releases a replacement blocked on stdin while the old child writes both wrap-up replies.
 with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \
+        patch.object(la, "openrouter_pricing", return_value={}), \
         patch.object(la, "openrouter_usage", return_value=None), patch.object(la.time, "sleep"):
     for ending in (False, True):
         writing = threading.Event()
