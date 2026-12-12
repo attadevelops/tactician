@@ -73,7 +73,7 @@ def apply(open_items, e, born):
         open_items[e["id"]] = {"id": e["id"], "pane": "agenda", "text": e["text"], "rank": e["rank"], "born": born}
     elif e["kind"] in ("done", "expire") and e.get("pane") == "agenda" and e["id"] in open_items:
         open_items[e["id"]]["done"] = born  # raised agenda items stay, struck through (tactician.py since 2026-10-09)
-    elif e["kind"] in ("done", "expire"):
+    elif e["kind"] in ("done", "expire", "retry"):
         open_items.pop(e["id"], None)
 
 

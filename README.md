@@ -173,6 +173,8 @@ The top of the board shows the active model and provider during live calls and r
 switch in place on the Claude subscription and keep the session's context. The picker waits for Claude Code to confirm.
 Changing providers or switching between OpenRouter models starts a new session with the transcript so far, the current
 board and pending Wrong marks. The board stays up while the new model takes about one turn to catch up.
+Select a Say item and click **Retry on another model**, or press **T** for the latest one. The picker starts a fresh session
+without that item and repeats its original Ask after takeover. Press **Esc** or **Cancel retry** to back out.
 
 OpenRouter options appear when `OPENROUTER_API_KEY` is set or the key is in `~/secrets/openrouter-tactician.env`
 (`TACTICIAN_OPENROUTER_ENV` overrides the path). Edit `models.toml` to change the shortlist, or pick **Other OpenRouter

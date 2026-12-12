@@ -41,6 +41,7 @@ def fake(ended=False):
     s = la.Session.__new__(la.Session); s.log = FakeOut(); s.ended = ended; s.wrapup = ""
     s.items, s.n_say, s.n_agenda, s.n_commit, s.events, s.items_log, s.cond = {}, 0, 0, 0, [], FakeOut(), threading.Condition()
     s.pending, s.screen, s.look, s.closed = [], None, False, threading.Event()
+    s.say_origins = {}
     s.rec, s.title = {"state": "recording", "since": "", "can_start": False}, "proj call"
     s.change = None
     s.model_status = {"provider": "anthropic", "model": "sonnet", "available": True}
@@ -126,10 +127,9 @@ assert la.CALL_WINDOW.search("Meet - abc-defg-hij") and not la.CALL_WINDOW.searc
 s = fake()
 s._note('{"say": [' + ", ".join(f'{{"lines": ["note {i}"], "importance": {1 + (i == 4)}}}' for i in range(5)) + "]}")
 assert [i["lines"][0] for i in s.items.values() if i["pane"] == "say"] == ["note 4", "note 0", "note 1"], s.items
-s.answering = True
-s._note('{"say": [{"lines": ["the answer"], "importance": 2}]}'); ans = f"s{s.n_say}"
+s._note('{"say": [{"lines": ["the answer"], "importance": 2}]}', question="[USER] What is the answer?"); ans = f"s{s.n_say}"
 s._note('{"say": [{"lines": ["a note"], "importance": 2}]}'); note = f"s{s.n_say}"
-assert s.items[ans].get("answer") and not s.items[note].get("answer") and not s.answering
+assert s.items[ans].get("answer") and not s.items[note].get("answer")
 s.items[ans]["born"] -= 300; s.items[note]["born"] -= 300; s.expire()
 assert ans in s.items and note not in s.items
 s.items[ans]["born"] -= 700; s.expire(); assert ans not in s.items
@@ -223,6 +223,11 @@ assert http("model", {"token": la.BoardHandler.token, **change}, host="evil.exam
 assert http("model", {"token": la.BoardHandler.token, **change}) == 204 and switches == [("anthropic", "opus")]
 s.switch_model = lambda *_: 409
 assert http("model", {"token": la.BoardHandler.token, **change}) == 409
+s.switch_model = lambda *args: switches.append(args) or 409
+retry_request = {**change, "id": "s1"}
+assert http("retry", {"token": "nope", **retry_request}) == 403 and len(switches) == 1
+assert http("retry", {"token": la.BoardHandler.token, **retry_request}) == 409
+assert switches[-1] == ("anthropic", "opus", "s1")
 s.mark = lambda iid, verdict, note="": verdict in ("done", "wrong")
 assert http("mark", {"token": la.BoardHandler.token, "id": "s1", "verdict": "wrong"}) == 204
 assert http("mark", {"token": "nope", "id": "s1", "verdict": "wrong"}) == 403 and http("other", {"token": la.BoardHandler.token}) == 403
@@ -395,8 +400,8 @@ class StreamP(FakeP):
         return self.input.get(timeout=2)["message"]["content"]
 
 
-def switch(session, provider, model):
-    t = threading.Thread(target=session.switch_model, args=(provider, model), daemon=True)
+def switch(session, provider, model, *args):
+    t = threading.Thread(target=session.switch_model, args=(provider, model, *args), daemon=True)
     t.start()
     return t
 
@@ -508,6 +513,72 @@ with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la
     assert [c.args for c in usage.call_args_list] == [("test-key",), ("test-key",)]
     assert " done: 10 turns, OpenRouter $0.250 (usage can lag about a minute), est. $0.080; resume with: cd " in session.log.lines[-1], session.log.lines[-1]
     assert session.log.lines[-1].endswith(" && claude --resume new-session\n")
+
+# Retry uses a fresh Claude even within one provider. Failed retries leave the old inputs intact.
+with (patch.object(la, "CLAUDE_BIN", "claude-fake"), patch.object(la.subprocess, "Popen", side_effect=spawn),
+      patch.object(la.time, "sleep")):
+    session = la.Session(tmp / "proj", "sonnet", "medium", "test-retry", FakeOut(), False, before="2026-12-11")
+    old = started.get(timeout=2)
+    session.set_rec("recording")
+    session.send_transcript(rows[:1])
+    assert la.format_batch(rows[:1]) in old.message()
+    old.result('{"say":[{"lines":["Search ships Monday"]}]}')
+    session.ask("What did they agree to?", "s1", "Search ships Monday")
+    question = old.message()
+    assert question == '[USER] About s1 "Search ships Monday": What did they agree to?'
+    old.result('{"say":[{"lines":["I cannot answer that","Ask someone else"]}]}')
+    with session.cond:
+        assert session.cond.wait_for(lambda: "s2" in session.items, timeout=2)
+    refused = session.items["s2"]
+    assert session.switch_model("anthropic", "sonnet", "s2") == 409
+    assert "different model" in session.model_status["error"] and session.items["s2"] is refused and started.empty()
+    wrong = '[WRONG] Alex marked s2 wrong: "I cannot answer that Ask someone else"'
+    with session.cond:
+        session.active.failed_inputs.append(la.Turn(tail=(wrong,)))
+        session.pending.append(wrong)
+    t = switch(session, "anthropic", "opus", "s2")
+    bad = started.get(timeout=2)
+    handoff = bad.message()
+    assert handoff.startswith("[HANDOFF]") and "s2" not in handoff and "I cannot answer" not in handoff
+    assert "s2" not in session.items and old.poll() is None
+    bad.result(error=True)
+    joined(t)
+    assert session.active.p is old and session.items["s2"] is refused
+    assert old.input.empty() and session.pending == [wrong] and "failed" in session.model_status["error"]
+
+    t = switch(session, "anthropic", "opus")
+    request = old.input.get(timeout=2)
+    old.emit(type="control_response", response={"subtype": "success", "request_id": request["request_id"]})
+    joined(t)
+    assert session.active.model == "opus" and session.switch_model("anthropic", "sonnet", "s2") == 409
+
+    session.ask("hold this turn open")
+    assert old.message() == "[USER] hold this turn open"
+    session.ask("Why?", "s2", "I cannot answer that Ask someone else")
+    t = switch(session, "anthropic", "haiku", "s2")
+    good = started.get(timeout=2)
+    handoff = good.message()
+    assert la.format_batch(rows[:1]) in handoff and "Search ships Monday" in handoff
+    assert "s2" not in handoff and "I cannot answer" not in handoff and good.input.empty()
+    session.send_transcript(rows[1:2])  # moves the pending mark into a slice after the snapshot
+    good.result("...")
+    joined(t)
+    assert session.active.p is good and old.poll() is not None and "s2" not in session.items
+    assert good.message() == "[USER] hold this turn open"
+    good.result("...")
+    assert good.message() == la.format_batch(rows[1:2]) + '\n' + session.board_line()
+    good.result("...")
+    assert good.message() == question
+    good.result("...")
+
+    t = switch(session, "anthropic", "opus", "s1")
+    last = started.get(timeout=2)
+    handoff = last.message()
+    assert "Search ships Monday" not in handoff and "Call transcript so far:" in handoff
+    last.result("...")
+    joined(t)
+    assert last.input.empty() and "s1" not in session.items
+    session.finish(wrapup=False)
 
 # A Claude-first run meters the OpenRouter handoff turn and shares its estimate with a reconnecting board.
 poll_reads, poll_values = Queue(), Queue()
@@ -659,6 +730,9 @@ with patch.object(la, "CODEX_BIN", str(codex)), patch.dict(os.environ, {
             session._enqueue(la.Turn("[SCREEN] Example", image=b"jpeg"))
             assert session.cond.wait_for(lambda: not session.active.queue, timeout=2)
         assert session.active.turns == 2 and session.items["s2"]["lines"] == ["Codex turn 2"]
+        active = session.active
+        assert session.switch_model("codex", "", "s2") == 409  # configured default resolves to the original model
+        assert session.active is active and "s2" in session.items and "different model" in session.model_status["error"]
         assert all("spend" not in e for e in session.events if e["kind"] == "model") and "spend" not in session.model_status
         session.finish(wrapup=False)
         assert "done: 2 turns, Codex subscription;" in session.log.lines[-1] and "$" not in session.log.lines[-1]
@@ -857,6 +931,7 @@ assert f.news(["Pat", "Y", "Dee", "Y", "Dee", "how do I install it?"]) == []
 # poll: news goes to the next slice as [CHAT]; a problem shows once on the board as a held chat note and goes when solved
 s = la.Session.__new__(la.Session); s.log, s.ended, s.out = FakeOut(), False, lambda *a, **k: None  # `fake` is a path by now
 s.items, s.n_say, s.events, s.items_log, s.cond, s.pending, s.screen = {}, 0, [], FakeOut(), threading.Condition(), [], None
+s.say_origins = {}
 s.rec = {"state": "recording"}
 reads = iter([(None, [], "no Accessibility permission"), (None, [], "no Accessibility permission"),
               ("Meeting chat", ["Sam", "Hi"], ""), ("Meeting chat", ["Sam", "Hi", "Sam", "does it post?"], ""),

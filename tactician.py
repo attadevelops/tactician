@@ -650,10 +650,9 @@ class ChatFeed:
                     session.retire(self.note, "done")
                     self.note = None
                 if problem and problem != "Zoom is not running":
-                    ans = getattr(session, "answering", False)  # a status note must not take the place of an answer
                     session._apply({"note": [{"lines": [f"Chat not read: {problem}", "Fix it, or keep an eye on the chat"],
                                               "importance": 2, "source": "chat reader", "chat": True}]})
-                    session.answering, self.note = ans, f"s{session.n_say}"
+                    self.note = f"s{session.n_say}"
         if problem:
             return False
         if wid:
@@ -908,7 +907,8 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
         /send {token, lane, items}: ticked action items to that lane's session (409 and the reason when not sent).
         /prompt {token, lane, items}: the same handoff as text, for Copy. /close {token}: the board closed after the call.
         /wrapup {token}: the wrap-up and packets so far, while the call goes on.
-        /model {token, provider, model}: switch models; progress and errors go to /events."""
+        /model {token, provider, model}: switch models; progress and errors go to /events.
+        /retry {token, id, provider, model}: retry a say item in a fresh session."""
         try:
             d = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 8000)))
         except ValueError:
@@ -920,6 +920,7 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
                "/send": lambda: self.session.send_items(get("lane"), get("items")),
                "/wrapup": lambda: self.session.checkpoint(),
                "/model": lambda: self.session.switch_model(get("provider"), get("model")),
+               "/retry": lambda: self.session.switch_model(get("provider"), get("model"), get("id")),
                "/close": lambda: self.session.closed.set() or True,
                "/record": lambda: self.session.rec["can_start"] and start_recording(self.session.title)}.get(self.path)
         allowed = (act or self.path == "/prompt") and self._local() and isinstance(d, dict) and secrets.compare_digest(
@@ -934,7 +935,7 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        self.send_response(409 if self.path == "/model" and text == 409 else 204 if text else 403)
+        self.send_response(409 if self.path in ("/model", "/retry") and text == 409 else 204 if text else 403)
         self.end_headers()
 
     def do_GET(self):
@@ -1374,6 +1375,7 @@ class Session:
         self.post = []  # plain-text replies after [MEETING ENDED]: the wrap-up, then the packets
         self.stderr = open(LOG_DIR / (name + ".stderr.log"), "w")
         self.items, self.n_say, self.n_agenda, self.n_commit, self.events = {}, 0, 0, 0, []  # the board: say, agenda, commit items by id
+        self.say_origins = {}  # item id -> ((provider, model), original [USER] text or "")
         self.pending = []  # the user's [WRONG] marks, sent with the next slice
         self.items_log = open(LOG_DIR / (name + ".items.jsonl"), "w")  # every board event, for the page and the evals
         self.cond = threading.Condition()  # wakes the page's event stream; its (reentrant) lock guards self.items across threads
@@ -1463,7 +1465,7 @@ class Session:
         child.reader.start()
         threading.Thread(target=self._writer, args=(child,), daemon=True).start()
 
-    def switch_model(self, provider, model):
+    def switch_model(self, provider, model, retry_id=None):
         model = model.strip()
         with self.cond:
             if self.change or self.collecting:
@@ -1480,7 +1482,16 @@ class Session:
                 return False
             old = self.active
             available = self._available(old)
-            if available and not old.control_id and (provider, model) == (old.provider, old.model):
+            retry = None
+            if retry_id is not None:
+                retry = self.items.get(retry_id)
+                if not retry or retry["pane"] != "say" or retry.get("note"):
+                    return False
+                origin, question = self.say_origins.get(retry_id, ((old.provider, old.model), ""))
+                if (provider, model) == origin:
+                    self._model_event(old.provider, old.model, available, error="Choose a different model to retry this item")
+                    return 409
+            elif available and not old.control_id and (provider, model) == (old.provider, old.model):
                 self._model_event(provider, model, True)
                 return True
             try:
@@ -1490,8 +1501,11 @@ class Session:
                 self._model_event(old.provider, old.model, available, error="OpenRouter needs an API key")
                 return True
             change = self.change = ModelSwitch(f"{provider}/{model or 'default'}")
+            if retry:
+                del self.items[retry_id]
+                self.event("retry", {"id": retry_id, "pane": "say"})
             self._model_event(old.provider, old.model, available, switching=change.target)
-            in_place = available and not old.control_id and provider == old.provider == "anthropic"
+            in_place = not retry and available and not old.control_id and provider == old.provider == "anthropic"
             if in_place:
                 change.control_id = old.control_id = str(uuid.uuid4())
                 old.control_model = model
@@ -1508,12 +1522,18 @@ class Session:
                 with self.cond:
                     change.replacement = replacement
                     self._watch(replacement)
+                    if not change.cancelled and retry and (replacement.provider, replacement.model) == origin:
+                        self._model_event(old.provider, old.model, self._available(old),
+                                          error="Choose a different model to retry this item")
+                        return 409
                     if not change.cancelled:
                         cutoff = self.input_seq
                         transcript, context = list(self.transcript), self.call_context
                         board = self.board_line(full=True) or "[BOARD] say: none; agenda: none"
                         marks = [m for turn in (*old.failed_inputs, *old.queue) for m in turn.tail if m.startswith("[WRONG]")]
                         marks += [m for m in self.pending if m.startswith("[WRONG]")]
+                        if retry:
+                            marks = [m for m in marks if not self._quotes_retry(m, retry)]
                 if not change.cancelled:
                     handoff = ("[HANDOFF] You are taking over a live call mid-way. Use this transcript and the current "
                                "board to catch up. Reply with the normal board JSON or ... for silence.\n"
@@ -1536,8 +1556,12 @@ class Session:
                 elif error is None:
                     error = f"{runtime} timed out while switching"
                 if not error and replacement:
-                    self._take_over(old, replacement, change, cutoff, marks)
+                    self._take_over(old, replacement, change, cutoff, marks, retry)
                     retire = old
+                    if retry:
+                        self.say_origins.pop(retry_id, None)
+                        if question:
+                            self._enqueue(Turn(question))
                     self.out(c("2", f"{now()} model: {change.target} (handoff)"))
                 if error:
                     self.out(c("31", f"{now()} model: {change.target} (switch error: {error})"))
@@ -1550,6 +1574,10 @@ class Session:
                     self._model_event(old.provider, old.model, self._available(old),
                                       error=f"Switch to {change.target} failed: {e.strerror or str(e)}")
         finally:
+            if retry and not retire:
+                with self.cond:
+                    self.items[retry_id] = retry
+                    self.event("add", {**retry, "restored": True})
             try:
                 if retire:
                     self._stop_child(retire, 0.5)
@@ -1561,27 +1589,38 @@ class Session:
                     self.cond.notify_all()
         return True
 
-    def _take_over(self, old, replacement, change, cutoff, marks):
+    @staticmethod
+    def _quotes_retry(text, item):
+        iid = item["id"]
+        if text.startswith((f'[USER] About {iid} "', f"[WRONG] {USER} marked {iid} wrong:")):
+            return True
+        quote = " ".join(" ".join(item["lines"]).split())
+        text = " ".join(text.split())
+        return any(f'"{q}"' in text or f'“{q}”' in text for q in (quote, quote[:300]))
+
+    def _take_over(self, old, replacement, change, cutoff, marks, retry=None):
         included = {id(m) for m in marks}  # match the captured occurrences, even if identical text is marked again
-        self.pending[:] = [m for m in self.pending if id(m) not in included]
+        self.pending[:] = [m for m in self.pending if id(m) not in included and not (retry and self._quotes_retry(m, retry))]
         # Even completed slices after the snapshot belong in the new session. Only unanswered questions follow them.
         replay = {t.seq: t for t in (*old.failed_inputs, *old.queue, *change.slices)}
         for seq in sorted(replay):
             turn = replay[seq]
-            if turn.priority == "later" or turn.text.startswith("[CONTEXT]"):
+            if turn.priority == "later" or turn.text.startswith("[CONTEXT]") or (retry and self._quotes_retry(turn.text, retry)):
                 continue
+            tail = tuple(m for m in turn.tail if id(m) not in included and not (retry and self._quotes_retry(m, retry)))
             if not turn.text:
-                turn = replace(turn, batch=turn.batch if seq > cutoff else "",
-                               tail=tuple(m for m in turn.tail if id(m) not in included))
+                turn = replace(turn, batch=turn.batch if seq > cutoff else "", tail=tail)
                 if not (turn.batch or turn.tail or turn.image):
                     continue
+            elif retry and tail != turn.tail:
+                turn = replace(turn, tail=tail)
             replacement.queue.append(turn)
         old.stopping = True
         old.queue.clear()
         old.failed_inputs.clear()
         self.active = replacement
         for text in replacement.texts:
-            self._note(text, collect=False)
+            self._note(text, collect=False, model=(replacement.provider, replacement.model))
         replacement.texts.clear()
         self.cond.notify_all()
 
@@ -1792,9 +1831,8 @@ class Session:
                 elif active:
                     n = len(self.post)
                     for text in child.texts:
-                        self.answering = turn.question
-                        self._note(text, collect=turn.priority == "later")
-                    self.answering = False
+                        self._note(text, collect=turn.priority == "later", question=turn.text if turn.question else "",
+                                   model=(child.provider, child.model))
                     turn.reply = "\n".join(self.post[n:])
                 turn.done = True
             child.busy = False
@@ -1814,7 +1852,7 @@ class Session:
                 msg = f"{now()} rate limit {status}: {info.get('rateLimitType')} at {int(100 * info.get('utilization', 0))}%, resets {reset}"
                 self.out(c("31" if status == "rejected" else "33", msg))
 
-    def _note(self, text, collect=None):
+    def _note(self, text, collect=None, question="", model=None):
         text = text.strip()
         if not text or text == SILENCE:
             return
@@ -1830,14 +1868,18 @@ class Session:
                 with self.cond:
                     self.post.append(text)
                     self.cond.notify_all()
+            elif model:  # mid-call prose (often a refusal) goes on the board too, so it is seen and can be retried
+                with self.cond:
+                    self._apply({"say": [{"lines": [ln for ln in text.splitlines() if ln.strip()][:4] or [text[:200]],
+                                          "importance": 1, "source": "plain reply"}]}, question, model)
             return
         with self.cond:
             try:
-                self._apply(obj)
+                self._apply(obj, question, model)
             except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
                 self.out(c("31", f"{now()} malformed board reply"))
 
-    def _apply(self, obj):
+    def _apply(self, obj, question="", model=None):
         says = [it for it in (obj.get("say") or []) if isinstance(it, dict)]
         # a held chat question is a quiet note whichever list the model put it in (replays posted them as say items);
         # only its "Good moment" nudge is said
@@ -1845,7 +1887,6 @@ class Session:
         says = [it for it in says if not any(it is h for h in held)]
         # three a reply, loudest first: on 2026-10-16 two answers posted 5 and 6 items, too many to read, all gone together
         says = sorted(says, key=lambda it: -max(1, min(3, int(it.get("importance") or 1))))[:SAY_MAX]
-        answer, self.answering = getattr(self, "answering", False) and bool(says), False
         # notes share the say ids and lifecycle; the board shows them under Say, smaller: never read aloud, never red
         notes = [{**it, "importance": min(2, int(it.get("importance") or 1)), "note": True}
                  for it in (obj.get("note") or []) if isinstance(it, dict)]
@@ -1858,9 +1899,11 @@ class Session:
             self.n_say += 1
             item = {"id": f"s{self.n_say}", "pane": "say", "lines": lines, "source": str(it.get("source") or ""),
                     "importance": max(1, min(3, int(it.get("importance") or 1))), "born": time.time(),
-                    **({"note": True} if it.get("note") else {"answer": True} if answer else {}),
+                    **({"note": True} if it.get("note") else {"answer": True} if question else {}),
                     **({"chat": True} if it.get("chat") else {})}  # a chat question waits for its moment: CHAT_AGE
             self.items[item["id"]] = item
+            if model and not item.get("note"):
+                self.say_origins[item["id"]] = model, question
             self.event("add", item)
             self.out("")  # logged as a NOTE block so the scorer and the judge read it like any other run
             self.out(c({3: "1;31", 2: "1;33", 1: "1;36"}[item["importance"]], f"{now()} NOTE") + f"\nNOTE: [{item['importance']}] {item['id']} " + ("(notes pane) " if item.get("note") else "")
@@ -1924,6 +1967,7 @@ class Session:
                 item["done"] = time.time()
             else:
                 del self.items[iid]
+                self.say_origins.pop(iid, None)
             self.event(why, {k: item[k] for k in ("id", "pane", "done") if k in item} | ({"by": by} if by else {}))
             return True
 
@@ -1939,6 +1983,7 @@ class Session:
                 self.retire(iid, "done", by="user")
             else:
                 del self.items[iid]
+                self.say_origins.pop(iid, None)
                 self.event("wrong", {"id": iid, "pane": item["pane"], "by": "user"})
                 note = " ".join(note.split())[:300]
                 self.pending.append(f'[WRONG] {USER} marked {iid} wrong: "{" ".join(item.get("lines") or [item.get("text", "")])}"'
