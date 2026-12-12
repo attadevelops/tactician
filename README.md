@@ -178,7 +178,10 @@ OpenRouter options appear when `OPENROUTER_API_KEY` is set or the key is in `~/s
 (`TACTICIAN_OPENROUTER_ENV` overrides the path). Edit `models.toml` to change the shortlist, or pick **Other OpenRouter
 model…** to enter a model ID. You can also start there with `--provider openrouter --model <model id>`. OpenRouter receives
 the transcript and any screens or project context the model is given. The run log reports the key's usage since the first
-OpenRouter start when usage is available. Codex is planned as a separate runtime in phase 2.
+OpenRouter start when usage is available.
+Codex appears when the CLI is on PATH and signed in to ChatGPT. Start with `--provider codex` and optionally `--model <id>`.
+The picker reads the Codex model catalog and accepts a custom ID. Edit `models.toml` to narrow the shortlist.
+Switches to, from, or between Codex models use a handoff. Codex runs read-only with no approvals and reports subscription usage.
 
 ## Evals
 

@@ -546,14 +546,16 @@
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then((groups) => {
         modelSelect.replaceChildren(new Option('Switch model…', ''));
-        const names = { anthropic: 'Anthropic', openrouter: 'OpenRouter' };
+        const names = { anthropic: 'Anthropic', openrouter: 'OpenRouter', codex: 'Codex' };
         for (const [provider, models] of Object.entries(groups)) {
           const group = document.createElement('optgroup');
           group.label = names[provider] || provider;
           for (const m of models) {
             group.append(new Option(m.label + (m.note ? ' — ' + m.note : ''), JSON.stringify([provider, m.id])));
           }
-          if (provider === 'openrouter') group.append(new Option('Other OpenRouter model…', 'custom'));
+          if (provider === 'openrouter' || provider === 'codex') {
+            group.append(new Option('Other ' + names[provider] + ' model…', 'custom-' + provider));
+          }
           modelSelect.append(group);
         }
         modelsReady = true;
@@ -563,10 +565,10 @@
   }
 
   function switchModel(provider, model) {
-    if (modelSelect.disabled || !model) return;
+    if (modelSelect.disabled || (!model && provider !== 'codex')) return;
     modelSelect.value = '';
     modelCustom.hidden = true;
-    const pending = { ...modelState, switching: provider + '/' + model };
+    const pending = { ...modelState, switching: provider + '/' + (model || 'default') };
     setModel(pending);
     fetch('/model', { method: 'POST', body: JSON.stringify({ token: TOKEN, provider, model }) })
       .then((r) => { if (!r.ok) throw new Error(r.status); })
@@ -576,7 +578,10 @@
   }
 
   modelSelect.addEventListener('change', () => {
-    if (modelSelect.value === 'custom') {
+    if (modelSelect.value.startsWith('custom-')) {
+      const name = modelSelect.value === 'custom-codex' ? 'Codex' : 'OpenRouter';
+      modelId.placeholder = name + ' model ID';
+      modelId.setAttribute('aria-label', modelId.placeholder);
       modelCustom.hidden = false;
       modelId.focus();
     } else {
@@ -586,7 +591,7 @@
   });
   modelPicker.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (!modelCustom.hidden) switchModel('openrouter', modelId.value.trim());
+    if (!modelCustom.hidden && modelId.value.trim()) switchModel(modelSelect.value.slice(7), modelId.value.trim());
   });
 
   // ---------------------------------------------------------------- the event stream

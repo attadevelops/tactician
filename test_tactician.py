@@ -311,7 +311,8 @@ print("brief ok")
 # Model list reads the same key as provider_env, with no network or real Claude.
 from queue import Queue
 keyfile = tmp / "openrouter.env"
-with patch.dict(os.environ, {"OPENROUTER_API_KEY": "", "TACTICIAN_OPENROUTER_ENV": str(keyfile)}):
+with patch.object(la, "CODEX_BIN", None), patch.dict(os.environ, {
+        "OPENROUTER_API_KEY": "", "TACTICIAN_OPENROUTER_ENV": str(keyfile)}):
     assert la.openrouter_key() is None and list(la.model_choices()) == ["anthropic"]
     assert [m["id"] for m in la.model_choices()["anthropic"]] == ["sonnet", "opus", "haiku"]
     assert list(json.load(urllib.request.urlopen(url + models_url, timeout=2))) == ["anthropic"]
@@ -488,6 +489,154 @@ with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la
     assert [c.args for c in usage.call_args_list] == [("test-key",), ("test-key",)]
     assert " done: 10 turns, OpenRouter $0.250 (usage can lag about a minute), est. $0.080; resume with: cd " in session.log.lines[-1], session.log.lines[-1]
     assert session.log.lines[-1].endswith(" && claude --resume new-session\n")
+
+# A real stdio subprocess checks the Codex handshake, discovery and sequential turn protocol.
+codex = tmp / "codex-fake"
+codex.write_text(r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+
+def event(method, **params):
+    send(method=method, params={"threadId": "codex-thread", **params})
+
+assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+assert "OPENAI_API_KEY" not in os.environ
+methods = []
+count = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    methods.append(method)
+    p = msg.get("params", {})
+    rid = msg.get("id")
+    if method == "initialize":
+        assert p["clientInfo"]["name"] == "tactician"
+        send(id=rid, result={})
+    elif method == "initialized":
+        assert rid is None
+    elif method == "account/read":
+        assert methods == ["initialize", "initialized", "account/read"] and p == {"refreshToken": False}
+        send(id=rid, result={"account": {"type": os.environ.get("FAKE_CODEX_ACCOUNT", "chatgpt")}})
+    elif method == "model/list":
+        assert p["modelProvider"] == "openai"
+        if os.environ.get("FAKE_CODEX_NO_CATALOG"):
+            send(id=rid, error={"code": -32601, "message": "unsupported"})
+        elif p.get("cursor"):
+            assert p["cursor"] == "p2"
+            send(id=rid, result={"data": [{"model": "fake-mini", "displayName": "Fake Mini"}], "nextCursor": None})
+        else:
+            send(id=rid, result={"data": [{"model": "fake-model", "displayName": "Fake Model"}], "nextCursor": "p2"})
+    elif method == "config/read":
+        send(id=rid, result={"config": {"mcp_servers": {"example": {"enabled": True}}}})
+    elif method == "thread/start":
+        assert p["approvalPolicy"] == "never" and p["sandbox"] == "read-only"
+        assert "live meeting prompter" in p["developerInstructions"]
+        assert p["config"] == {"mcp_servers": {"example": {"enabled": False}}}
+        model = p["model"] or "fake-default"
+        send(id=rid, result={"thread": {"id": "codex-thread"}, "model": model,
+                             "approvalPolicy": "never", "sandbox": {"type": "readOnly"}})
+    elif method == "turn/start":
+        assert p["threadId"] == "codex-thread"
+        if model == "rejected-model":
+            send(id=rid, error={"code": -32602, "message": "model unavailable"})
+            continue
+        count += 1
+        turn = {"id": str(count)}
+        # Notifications may start arriving before the request response.
+        event("turn/started", turn=turn)
+        send(id=rid, result={"turn": turn})
+        text = p["input"][0]["text"]
+        if text.startswith("[HANDOFF]"):
+            assert "Call transcript so far:" in text and "[CONTEXT] Test call" in text
+            assert "[11:33:10] Speaker 1:" in text and "[BOARD]" in text
+            if model != "fake-mini":
+                assert "[WRONG]" in text
+            if model == "slow-model":
+                gate = Path(os.environ["FAKE_CODEX_GATE"])
+                gate.with_suffix(".received").touch()
+                while not gate.exists():
+                    time.sleep(0.01)
+        if text == "[SCREEN] Example":
+            assert p["input"][1] == {"type": "image", "url": "data:image/jpeg;base64,anBlZw=="}
+        event("item/completed", turnId="unrelated", item={"type": "agentMessage", "text": "unexpected"})
+        event("item/completed", turnId=turn["id"], item={"type": "agentMessage", "phase": "commentary", "text": "Looking..."})
+        reply = {"bad-model": "plain prose", "fake-mini": "..."}.get(
+            model, 'Board: {"say":[{"lines":["Codex turn %s"]}]}' % count)
+        event("item/completed", turnId=turn["id"], item={"type": "agentMessage", "phase": "final_answer", "text": reply})
+        event("turn/completed", turn={**turn, "status": "completed"})
+    else:
+        raise AssertionError(method)
+''')
+codex.chmod(0o755)
+real_popen = la.subprocess.Popen
+gate = tmp / "codex-gate"
+
+with patch.object(la, "CODEX_BIN", str(codex)), patch.dict(os.environ, {
+        "OPENAI_API_KEY": "unused-test-key", "FAKE_CODEX_GATE": str(gate)}), patch.object(la.time, "sleep"):
+    assert [m["id"] for m in la.model_choices()["codex"]] == ["", "fake-model", "fake-mini"]
+    assert json.load(urllib.request.urlopen(url + models_url, timeout=2))["codex"][1]["label"] == "Fake Model"
+    with patch.dict(os.environ, {"FAKE_CODEX_ACCOUNT": "apiKey"}):
+        assert "codex" not in la.model_choices()
+    with patch.dict(os.environ, {"FAKE_CODEX_NO_CATALOG": "1"}):
+        assert [m["id"] for m in la.model_choices()["codex"]] == [""]
+    with patch.object(la, "CLAUDE_BIN", None):
+        session = la.Session(tmp / "proj", None, "medium", "test-codex", FakeOut(), False,
+                             before="2026-12-11", provider="codex")
+        assert session.model_status["model"] == "fake-default"
+        session.send("[CONTEXT] Test call")
+        with session.cond:
+            session._enqueue(la.Turn("[SCREEN] Example", image=b"jpeg"))
+            assert session.cond.wait_for(lambda: not session.active.queue, timeout=2)
+        assert session.active.turns == 2 and session.items["s2"]["lines"] == ["Codex turn 2"]
+        session.finish(wrapup=False)
+        assert "done: 2 turns, Codex subscription;" in session.log.lines[-1] and "$" not in session.log.lines[-1]
+        assert "codex resume" in session.log.lines[-1]
+
+    def mixed_spawn(cmd, **opts):
+        return real_popen(cmd, **opts) if cmd[0] == str(codex) else spawn(cmd, **opts)
+
+    with patch.object(la, "CLAUDE_BIN", "claude-fake"), patch.object(la.subprocess, "Popen", side_effect=mixed_spawn):
+        session = la.Session(tmp / "proj", "sonnet", "medium", "test-codex-handoff", FakeOut(), False, before="2026-12-11")
+        old = started.get(timeout=2)
+        session.send("[CONTEXT] Test call")
+        assert old.message() == "[CONTEXT] Test call"
+        old.result('{"say":[{"lines":["Old line"]}]}')
+        with session.cond:
+            assert session.cond.wait_for(lambda: "s1" in session.items, timeout=2)
+        session.mark("s1", "wrong", "incorrect")
+        session.send_transcript(rows[:1])
+        assert "[WRONG]" in old.message()
+        for invalid in ("rejected-model", "bad-model"):
+            joined(switch(session, "codex", invalid))
+            assert session.active.p is old and old.poll() is None and session.model_status["error"]
+        t = switch(session, "codex", "slow-model")
+        received = gate.with_suffix(".received")
+        deadline = time.monotonic() + 2
+        while not received.exists() and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        assert received.exists() and session.active.p is old and old.poll() is None
+        gate.touch()
+        joined(t)
+        assert session.active.provider == "codex" and old.poll() is not None
+        assert session.items["s2"]["lines"] == ["Codex turn 1"]
+        codex_child = session.active
+        joined(switch(session, "codex", "fake-mini"))
+        assert session.active.model == "fake-mini" and codex_child.p.poll() is not None
+        codex_child = session.active
+        t = switch(session, "anthropic", "sonnet")
+        replacement = started.get(timeout=2)
+        assert "[HANDOFF]" in replacement.message() and "Codex turn 1" in session.board_line(full=True)
+        assert session.active is codex_child and codex_child.p.poll() is None
+        replacement.result("...")
+        joined(t)
+        assert session.active.p is replacement and codex_child.p.poll() is not None
+        session.finish(wrapup=False)
 
 # Cancellation also releases a replacement blocked on stdin while the old child writes both wrap-up replies.
 with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \

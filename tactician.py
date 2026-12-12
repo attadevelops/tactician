@@ -14,6 +14,7 @@ Configuration and all call data live in the tenant folder, ~/.tactician (or $TAC
 Type a line while it runs to ask the assistant something directly, or ask on the board: click an item, or press /.
 """
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -32,6 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,6 +47,7 @@ ROOTS = [Path(r).expanduser() for r in CONFIG.get("project_roots", [])]  # proje
 LOG_DIR = HOME / "logs"
 # PATH usually holds the cmux shim first; the real binary avoids cmux's injected hooks.
 CLAUDE_BIN = str(Path.home() / ".local/bin/claude") if (Path.home() / ".local/bin/claude").exists() else shutil.which("claude")
+CODEX_BIN = shutil.which("codex")
 
 SILENCE = "..."
 # ponytail: one poll interval doubles as the batch window; Muesli writes a row about every five seconds, so 5 is the floor.
@@ -1093,21 +1096,102 @@ def openrouter_key():
     return m.group(1) if m else None
 
 
+def model_shortlist(provider):
+    try:
+        models = tomllib.loads(MODELS_FILE.read_text()).get(provider, [])
+    except (OSError, ValueError):
+        return []
+    if not isinstance(models, list) or not all(
+        isinstance(m, dict) and isinstance(m.get("id"), str)
+        and all(isinstance(m.get(k, ""), str) for k in ("label", "note")) for m in models
+    ):
+        return []
+    return [{"id": m["id"], "label": m.get("label", m["id"]), "note": m.get("note", "")} for m in models]
+
+
 def model_choices():
     choices = {"anthropic": [{"id": m, "label": m.capitalize()} for m in CLAUDE_MODELS]}
     if openrouter_key():
-        try:
-            models = tomllib.loads(MODELS_FILE.read_text()).get("openrouter", [])
-        except (OSError, ValueError):
-            models = []
-        if not isinstance(models, list) or not all(
-            isinstance(m, dict) and isinstance(m.get("id"), str)
-            and all(isinstance(m.get(k, ""), str) for k in ("label", "note")) for m in models
-        ):
-            models = []
-        choices["openrouter"] = [{"id": m["id"], "label": m.get("label", m["id"]), "note": m.get("note", "")}
-                                 for m in models]
+        choices["openrouter"] = model_shortlist("openrouter")
+    codex = codex_models()
+    if codex is not None:
+        choices["codex"] = codex
     return choices
+
+
+def codex_process(cwd, stderr):
+    if not CODEX_BIN:
+        raise OSError("codex binary not found")
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+    cmd = [CODEX_BIN, "app-server", "--listen", "stdio://", "-c", 'model_provider="openai"',
+           "-c", 'forced_login_method="chatgpt"', "--disable", "apps", "--disable", "hooks", "--disable", "plugins"]
+    return subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=stderr, text=True, encoding="utf-8", bufsize=1, env=env)
+
+
+def write_message(p, message):
+    p.stdin.write(json.dumps(message) + "\n")
+    p.stdin.flush()
+
+
+@contextmanager
+def codex_startup(p):
+    """Only startup uses blocking RPCs. Bound the pipe reads before handing it to the session reader."""
+    def request(method, **params):
+        rid = str(uuid.uuid4())
+        write_message(p, {"id": rid, "method": method, "params": params})
+        for raw in p.stdout:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == rid and "method" not in msg:
+                if isinstance(msg.get("result"), dict):
+                    return msg["result"]
+                raise OSError(f"Codex rejected {method}")
+        raise OSError(f"Codex exited or timed out during {method}")
+
+    timer = threading.Timer(8, p.kill)
+    timer.start()
+    try:
+        request("initialize", clientInfo={"name": "tactician", "title": "Tactician", "version": "1"})
+        write_message(p, {"method": "initialized"})
+        account = request("account/read", refreshToken=False).get("account") or {}
+        if account.get("type") != "chatgpt":
+            raise OSError("Codex needs a ChatGPT login (run codex login)")
+        yield request
+    finally:
+        timer.cancel()
+        timer.join()
+
+
+def codex_models():
+    if not CODEX_BIN:
+        return None
+    shortlist = model_shortlist("codex")
+    default = next((m for m in shortlist if not m["id"]), {"id": "", "label": "Configured default"})
+    models = {}
+    try:
+        with codex_process("/private/tmp", subprocess.DEVNULL) as p:
+            try:
+                with codex_startup(p) as request:
+                    try:
+                        page = request("model/list", modelProvider="openai")
+                        while True:
+                            for m in page.get("data", []):
+                                models[m["model"]] = {"id": m["model"], "label": m["displayName"]}
+                            cursor = page.get("nextCursor")
+                            if not cursor:
+                                break
+                            page = request("model/list", modelProvider="openai", cursor=cursor)
+                    except OSError:
+                        pass  # The CLI can still pick its configured model when discovery is unavailable.
+            finally:
+                p.kill()
+    except OSError:
+        return None
+    preferred = [m for m in shortlist if m["id"] in models]
+    return [default, *(preferred or models.values())]
 
 
 def provider_env(provider, model):
@@ -1179,6 +1263,12 @@ class Child:
 
 
 @dataclass
+class CodexChild(Child):
+    request_id: str = None
+    turn_id: str = None
+
+
+@dataclass
 class ModelSwitch:
     target: str
     replacement: Child = None
@@ -1191,7 +1281,7 @@ class ModelSwitch:
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
     def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False, provider="anthropic"):
-        if not CLAUDE_BIN:
+        if provider != "codex" and not CLAUDE_BIN:
             sys.exit("claude binary not found")
         overrides = provider_env(provider, model)
         context, add_dirs, brief = load_context(project)
@@ -1242,11 +1332,42 @@ class Session:
         self.input_seq = 0
         self.call_context = ""
         self.openrouter_key = self.openrouter_start = None
-        self.active = self._start(provider, model, overrides)
+        try:
+            self.active = self._start(provider, model, overrides)
+        except OSError as e:
+            if provider != "codex":
+                raise
+            self.stderr.close()
+            self.items_log.close()
+            sys.exit(str(e))
+        self.model_status["model"] = self.active.model
         with self.cond:
             self._watch(self.active)
 
     def _start(self, provider, model, overrides, change=None):
+        if provider == "codex":
+            with self.cond:
+                if change and change.cancelled:
+                    return None
+                p = codex_process(self.cwd, self.stderr)
+            try:
+                with codex_startup(p) as request:
+                    config = request("config/read", cwd=str(self.cwd))["config"]
+                    # The shell sandbox does not constrain MCP servers.
+                    mcp = {name: {"enabled": False} for name in config.get("mcp_servers") or {}}
+                    thread = request("thread/start", model=model or None, cwd=str(self.cwd),
+                                     approvalPolicy="never", sandbox="read-only",
+                                     developerInstructions=self.prompt, config={"mcp_servers": mcp})
+                if thread["approvalPolicy"] != "never" or thread["sandbox"]["type"] != "readOnly":
+                    raise OSError("Codex did not start with a read-only sandbox and no approvals")
+                return CodexChild(p, provider, thread["model"], session_id=thread["thread"]["id"])
+            except (OSError, KeyError, TypeError) as e:
+                p.kill()
+                with p:
+                    pass
+                raise OSError(str(e)) from e
+        if not CLAUDE_BIN:
+            raise OSError("claude binary not found")
         # OpenRouter replaces Claude Code's prompt, whose security-policy paragraph Gemini's filter blocked.
         cmd = [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--model", model, "--effort", self.effort, "--permission-mode", "dontAsk",
@@ -1290,6 +1411,9 @@ class Session:
             if provider == "anthropic":
                 if model not in CLAUDE_MODELS:
                     return False
+            elif provider == "codex":
+                if model and (len(model) > 250 or not model.isprintable()):
+                    return False
             elif provider != "openrouter" or not OPENROUTER_ID.fullmatch(model):
                 return False
             if self.ended or self.stop_asked or self.rec["state"] in ("ended", "done"):
@@ -1304,7 +1428,7 @@ class Session:
             except SystemExit:
                 self._model_event(old.provider, old.model, available, error="OpenRouter needs an API key")
                 return True
-            change = self.change = ModelSwitch(f"{provider}/{model}")
+            change = self.change = ModelSwitch(f"{provider}/{model or 'default'}")
             self._model_event(old.provider, old.model, available, switching=change.target)
             in_place = available and not old.control_id and provider == old.provider == "anthropic"
             if in_place:
@@ -1345,10 +1469,11 @@ class Session:
                 if change.cancelled:
                     return True
                 error = change.result
+                runtime = "Codex" if provider == "codex" else "Claude"
                 if not self._available(child):
-                    error = error or "Claude exited while switching"
+                    error = error or f"{runtime} exited while switching"
                 elif error is None:
-                    error = "Claude timed out while switching"
+                    error = f"{runtime} timed out while switching"
                 if not error and replacement:
                     self._take_over(old, replacement, change, cutoff, marks)
                     retire = old
@@ -1362,7 +1487,7 @@ class Session:
             with self.cond:
                 if not change.cancelled:
                     self._model_event(old.provider, old.model, self._available(old),
-                                      error=f"Switch to {change.target} failed: {e.strerror or type(e).__name__}")
+                                      error=f"Switch to {change.target} failed: {e.strerror or str(e)}")
         finally:
             try:
                 if retire:
@@ -1454,7 +1579,8 @@ class Session:
         child.closed = True
         if child is self.active and not child.stopping:
             extra = {"switching": self.change.target} if self.model_status.get("switching") else {}
-            self._model_event(child.provider, child.model, False, error="Claude exited; choose a model to continue", **extra)
+            runtime = "Codex" if child.provider == "codex" else "Claude"
+            self._model_event(child.provider, child.model, False, error=f"{runtime} exited; choose a model to continue", **extra)
         self.cond.notify_all()
 
     def _reader(self, child):
@@ -1466,11 +1592,48 @@ class Session:
                     continue
                 if isinstance(d, dict):
                     with self.cond:
-                        self._read_message(child, d)
+                        if child.provider == "codex":
+                            self._read_codex(child, d)
+                        else:
+                            self._read_message(child, d)
         finally:
             child.p.stdout.close()
             with self.cond:
                 self._child_closed(child)
+
+    def _read_codex(self, child, msg):
+        if not child.busy:
+            return
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        error, status = None, "completed"
+        if not method and msg.get("id") == child.request_id:
+            child.turn_id = ((msg.get("result") or {}).get("turn") or {}).get("id")
+            if child.turn_id:
+                return
+            status, error = "rejected", (msg.get("error") or {}).get("message")
+        elif params.get("threadId") != child.session_id:
+            return
+        elif method == "turn/started":
+            child.turn_id = child.turn_id or params["turn"]["id"]
+            return
+        elif method == "item/completed":
+            if child.turn_id == params.get("turnId"):
+                item = params["item"]
+                if item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer"):
+                    child.texts[:] = [item["text"]]
+            return
+        elif method == "turn/completed" and params["turn"]["id"] == child.turn_id:
+            turn = params["turn"]
+            status, error = turn["status"], (turn.get("error") or {}).get("message")
+        else:
+            return
+        child.request_id = child.turn_id = None
+        if status == "completed" and self.change and self.change.replacement is child and self.active is not child:
+            if not child.texts or (child.texts[0].strip() != SILENCE and parse_items(child.texts[0]) is None):
+                status = "invalid board reply"
+        self._read_message(child, {"type": "result", "subtype": status, "is_error": status != "completed",
+                                   "result": error})
 
     def _read_message(self, child, d):
         t, st = d.get("type"), d.get("subtype")
@@ -1513,7 +1676,8 @@ class Session:
             if active and d.get("is_error"):
                 self.out(c("31", f"{now()} turn error: {st} {str(d.get('result') or d.get('errors'))[:200]}"))
             if handoff and change.result is None:
-                change.result = f"Claude's first turn failed ({st})" if d.get("is_error") else ""
+                runtime = "Codex" if child.provider == "codex" else "Claude"
+                change.result = f"{runtime}'s first turn failed ({st})" if d.get("is_error") else ""
             if child.busy and child.queue:
                 turn = child.queue.popleft()
                 if active and d.get("is_error"):
@@ -1815,10 +1979,20 @@ class Session:
                         turn = child.queue[0]
                         child.busy = True
                         board = self.board_line() if not turn.text else ""
+                        if child.provider == "codex":
+                            child.request_id = str(uuid.uuid4())
                 if msg is None:
-                    msg = self._turn_message(turn, board)
-                child.p.stdin.write(json.dumps(msg) + "\n")
-                child.p.stdin.flush()
+                    if child.provider == "codex":
+                        text = self._turn_text(turn, board)
+                        inputs = [{"type": "text", "text": text, "text_elements": []}]
+                        if turn.image:
+                            jpeg = base64.b64encode(turn.image).decode()
+                            inputs.append({"type": "image", "url": f"data:image/jpeg;base64,{jpeg}"})
+                        msg = {"id": child.request_id, "method": "turn/start",
+                               "params": {"threadId": child.session_id, "input": inputs}}
+                    else:
+                        msg = self._turn_message(turn, board)
+                write_message(child.p, msg)
         except OSError:
             with self.cond:
                 self._child_closed(child)
@@ -1829,10 +2003,14 @@ class Session:
                 pass
 
     @staticmethod
+    def _turn_text(turn, board):
+        return "\n".join(t for t in (turn.text or turn.batch, *turn.tail, board) if t)
+
+    @staticmethod
     def _turn_message(turn, board):
-        text = "\n".join(t for t in (turn.text or turn.batch, *turn.tail, board) if t)
+        text = Session._turn_text(turn, board)
         content = text if not turn.image else [{"type": "text", "text": text}, {"type": "image", "source": {
-            "type": "base64", "media_type": "image/jpeg", "data": __import__("base64").b64encode(turn.image).decode()}}]
+            "type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(turn.image).decode()}}]
         msg = {"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": content}}
         if turn.priority:
             msg["priority"] = turn.priority
@@ -1952,8 +2130,11 @@ class Session:
         if any(child.provider == "anthropic" for child in children):
             estimate = sum(child.cost for child in children if child.provider == "anthropic")
             costs.append(f"est. ${estimate:.3f}")
+        if any(child.provider == "codex" for child in children):
+            costs.append("Codex subscription")
         turns = sum(child.turns for child in children)
-        last = next((child for child in reversed(children) if child.session_id), None)
+        last = next((other for other in reversed(children) if other.session_id and
+                     (other.provider != "codex" or other is child)), None)
         self.out(c("2", f"{now()} done: {turns} turns, {', '.join(costs)}; resume with: {self._resume(last)}"))
         saved = bool(self.wrapup and self.archive)  # the board's last word: it shows the wrap-up and packets, End just closes it
         self.set_rec("done", saved=saved, **({"wrapup": self.wrapup, "packets": packets} if saved else {}))
@@ -1963,6 +2144,8 @@ class Session:
     def _resume(self, child):
         if child is None:
             return "unavailable"
+        if child.provider == "codex":
+            return f"cd {shlex.quote(str(self.cwd))} && codex resume --sandbox read-only --ask-for-approval never {shlex.quote(child.session_id)}"
         env = ""
         if child.provider == "openrouter":
             overrides = openrouter_env(child.model, "")
@@ -2011,10 +2194,10 @@ def main():
     ap.add_argument("--from", dest="t_from", metavar="HH:MM:SS", help="replay: first timestamp")
     ap.add_argument("--to", dest="t_to", metavar="HH:MM:SS", help="replay: last timestamp")
     ap.add_argument("--probe", action="store_true", help="tail Muesli only, print lag, no Claude")
-    ap.add_argument("--model", default="sonnet")
+    ap.add_argument("--model", help="model ID (defaults to sonnet for Claude or the configured model for Codex)")
     ap.add_argument("--effort", default="medium")
-    ap.add_argument("--provider", choices=["anthropic", "openrouter"], default="anthropic",
-                    help="openrouter: --model is an OpenRouter model id (e.g. deepseek/deepseek-v4.1-flash); key from ~/secrets/openrouter-tactician.env")
+    ap.add_argument("--provider", choices=["anthropic", "openrouter", "codex"], default="anthropic",
+                    help="OpenRouter uses the key in ~/secrets/openrouter-tactician.env. Codex uses the CLI's ChatGPT login.")
     ap.add_argument("--poll", type=float, default=POLL_S, help="seconds between transcript batches")
     ap.add_argument("--show-transcript", action="store_true", help="echo transcript lines in the console")
     ap.add_argument("--with", dest="participants", metavar="NAMES", help='who is on the call, e.g. "Sam (manager, not technical), Pat (tech lead)"')
@@ -2029,6 +2212,8 @@ def main():
     ap.add_argument("--prompter", action="store_true", help="also show the line to say in Textream, under the notch of the built-in screen")
     ap.add_argument("--preset", metavar="NAME", help="a start from the config's [presets.NAME]: project, context, participants, zoom_chat, prompter")
     a = ap.parse_args()
+    if a.model is None and a.provider != "codex":
+        a.model = "sonnet"
     if a.chat_probe:
         title, lines, problem = read_zoom_chat()
         for p in zoom_pids():

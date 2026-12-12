@@ -28,3 +28,8 @@ note = "intel 43; $1.43/$4.28"
 id = "z-ai/glm-5.4"
 label = "GLM-5.4"
 note = "open weights; intel 42; $1.4/$4.4"
+
+# Add IDs from the Codex catalog here to narrow the picker to a shortlist.
+[[codex]]
+id = ""
+label = "Configured default"
