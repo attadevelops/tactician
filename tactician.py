@@ -1055,7 +1055,9 @@ def provider_env(provider, model):
     return {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": "",
             "ANTHROPIC_MODEL": model, "ANTHROPIC_SMALL_FAST_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
-            "CLAUDE_CODE_SUBAGENT_MODEL": model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+            "CLAUDE_CODE_SUBAGENT_MODEL": model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # deferred tools need a tool-search tool OpenRouter only offers Anthropic models: Gemini refused every request
+            "ENABLE_TOOL_SEARCH": "false"}
 
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
@@ -1089,7 +1091,8 @@ class Session:
                "--verbose", "--model", model, "--effort", effort, "--permission-mode", "dontAsk",
                "--setting-sources", "project", "--strict-mcp-config", "--max-turns", "12",
                "--settings", json.dumps(DENY_SETTINGS), "--name", name,
-               "--append-system-prompt", prompt]
+               "--system-prompt" if provider == "openrouter" else "--append-system-prompt", prompt]
+        # openrouter: Tactician's prompt replaces Claude Code's own, whose security-policy paragraph Gemini's filter blocked
         cmd += ["--tools", *TOOLS, "--allowedTools", *ALLOWED_TOOLS, *([allow] if allow else []), "--disallowedTools", "Edit", "Write", "--add-dir", *add_dirs]
         # Lean context: the session runs from an empty directory under /private/tmp, so the project's own CLAUDE.md, rules,
         # hooks and skills are not auto-discovered (37k tokens per turn in one large project, used by no note in a measured call); the
