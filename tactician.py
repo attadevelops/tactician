@@ -29,6 +29,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -770,13 +771,20 @@ def tail_replay(rows, speed):
 def parse_items(text):
     """The JSON object of a board reply, or None for plain text ("...", the wrap-up, a reply that ignored the format)."""
     t = re.sub(r"^```[a-z]*\n|\n?```$", "", text.strip()).strip()
-    if not t.startswith("{"):
+    try:
+        obj = json.loads(t, strict=False)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    start = t.find("{")
+    if start <= 0:
         return None
     try:
-        obj = json.loads(t)
+        obj = json.loads(t[start:t.rfind("}") + 1], strict=False)
     except ValueError:
         return None
-    return obj if isinstance(obj, dict) else None
+    # ponytail: one brace span, gated by board keys so prose with incidental JSON stays prose
+    return obj if isinstance(obj, dict) and obj.keys() & {"say", "note", "agenda", "commit", "done", "look"} else None
 
 
 ECHO_S = (90, 30)  # an "Others" line this many seconds before / after a "You" line can be its echo (Muesli stamps Others ~34 s early)
@@ -1059,6 +1067,17 @@ def provider_env(provider, model):
             # deferred tools need a tool-search tool OpenRouter only offers Anthropic models: Gemini refused every request
             "ENABLE_TOOL_SEARCH": "false"}
 
+
+def openrouter_usage(key):
+    try:
+        req = urllib.request.Request("https://openrouter.ai/api/v1/key")
+        req.add_unredirected_header("Authorization", f"Bearer {key}")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return float(json.load(r)["data"]["usage"])
+    except Exception:
+        return None
+
+
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
     def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False, provider="anthropic"):
@@ -1119,6 +1138,8 @@ class Session:
         # A reply is a few hundred tokens of JSON; on 2026-12-04 one reply degenerated into ~128k lines of "..." and the
         # board went silent for ten minutes of a job interview. The cap bounds a runaway to about a minute.
         env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS), **provider_env(provider, model)}
+        self.openrouter_key = env["ANTHROPIC_AUTH_TOKEN"] if provider == "openrouter" else None
+        self.openrouter_start = openrouter_usage(self.openrouter_key) if self.openrouter_key else None
         self.p = subprocess.Popen(cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=self.stderr, text=True, bufsize=1, env=env)
         self.lock = threading.Lock()
@@ -1489,7 +1510,11 @@ class Session:
             self.out(c("2", f"{now()} wrap-up archived: {self.archive}"))
             if getattr(self, "heard", False):  # a call no transcript reached has nothing for the source of truth
                 after_call(self.archive, self.out)
-        self.out(c("2", f"{now()} done: {self.turns} turns, est. ${self.cost:.3f}; resume with: cd {self.cwd} && claude --resume {self.session_id}"))
+        usage = openrouter_usage(self.openrouter_key) if self.openrouter_key else None
+        cost = f"est. ${self.cost:.3f}"
+        if usage is not None and self.openrouter_start is not None:
+            cost = f"OpenRouter ${usage - self.openrouter_start:.3f} (usage can lag about a minute)"
+        self.out(c("2", f"{now()} done: {self.turns} turns, {cost}; resume with: cd {self.cwd} && claude --resume {self.session_id}"))
         saved = bool(self.wrapup and self.archive)  # the board's last word: it shows the wrap-up and packets, End just closes it
         self.set_rec("done", saved=saved, **({"wrapup": self.wrapup, "packets": packets} if saved else {}))
         self.items_log.close()

@@ -3,6 +3,8 @@ import os
 import tempfile
 import time
 from datetime import datetime, timezone
+from io import BytesIO
+from unittest.mock import patch
 os.environ["TACTICIAN_HOME"] = tempfile.mkdtemp()  # hermetic: never the machine's real tenant folder
 import tactician as la
 la.USER = "Alex"
@@ -68,6 +70,12 @@ assert "NOTE: [2] s2 (notes pane) Prod stays one project per client (brief)" in 
 assert n.board_line().startswith('[BOARD] say: s1 "Yes, same code for every client", s2 (note) "Prod stays'), n.board_line()
 n.items["s2"]["born"] -= 300; n.expire(); assert "s2" not in n.items and "s1" in n.items
 assert la.parse_items("...") is None and la.parse_items("NOTE: x") is None and la.parse_items("[1]") is None
+assert la.parse_items('{"say": [{"lines": ["a\tb\nc"]}]}') == {"say": [{"lines": ["a\tb\nc"]}]}
+assert la.parse_items('Here you go: {"say": []}') == {"say": []}
+assert la.parse_items('Here you go: {"note": []}') == {"note": []}
+assert la.parse_items('Wrap-up: see `{"a": 1}`.') is None
+assert la.parse_items('[{"say": []}]') is None
+assert la.parse_items('```json\n{"say": []}\n```') == {"say": []}
 # a raised agenda item stays, struck through: out of the ranking, listed as raised, reopened by a re-rank
 s._note('{"done": ["a2"]}')
 assert "done" in s.items["a2"] and s.events[-1] == {**s.events[-1], "kind": "done", "id": "a2", "pane": "agenda", "done": s.items["a2"]["done"]}
@@ -119,6 +127,14 @@ s.items[ans]["born"] -= 300; s.items[note]["born"] -= 300; s.expire()
 assert ans in s.items and note not in s.items
 s.items[ans]["born"] -= 700; s.expire(); assert ans not in s.items
 print("board ok")
+
+with patch("urllib.request.urlopen", return_value=BytesIO(b'{"data": {"usage": 1.25}}')) as fetch:
+    assert la.openrouter_usage("test-key") == 1.25
+    req = fetch.call_args.args[0]
+    assert req.full_url == "https://openrouter.ai/api/v1/key" and req.get_method() == "GET"
+    assert req.get_header("Authorization") == "Bearer test-key" and fetch.call_args.kwargs == {"timeout": 10}
+with patch("urllib.request.urlopen", side_effect=TimeoutError):
+    assert la.openrouter_usage("test-key") is None
 
 # audio: the mic hearing the speakers is dropped, the user's own words are kept, a dead Others track is noticed
 row = lambda t, who, text: {"timestamp_label": t, "speaker": who, "text": text}
@@ -256,12 +272,16 @@ class FakeP:
     stdin = FakeOut(); stdin.close = lambda: None
     def poll(self): return None
     def wait(self, timeout=None): return 0
-s3 = fake(); s3.post = []; s3.p, s3.lock, s3.stderr, s3.out = FakeP(), threading.Lock(), FakeOut(), lambda *_: None
+s3 = fake(); s3.post = []; s3.p, s3.lock, s3.stderr, s3.out = FakeP(), threading.Lock(), FakeOut(), s3.log.write
 s3.stderr.close = s3.items_log.close = lambda: None
 s3.archive, s3.header, s3.turns, s3.cost, s3.cwd, s3.session_id = la.MEETINGS_DIR / "rv" / "2026-10-19-1130.md", "# call", 1, 0.0, tmp, "x"
+s3.openrouter_key, s3.openrouter_start = "test-key", 1.0
 s3._ask_after = lambda msg, *a: "## general\n1. do y" if msg.startswith("[PACKETS]") else "Flagged: x"
 la.time.sleep, sleep = (lambda *_: None), la.time.sleep
-s3.finish(); la.time.sleep = sleep
+with patch.object(la, "openrouter_usage", return_value=1.25):
+    s3.finish()
+la.time.sleep = sleep
+assert f" done: 1 turns, OpenRouter $0.250 (usage can lag about a minute); resume with: cd {tmp} && claude --resume x" in s3.log.lines[-1]
 done = s3.events[-1]
 assert done["kind"] == "rec" and done["state"] == "done" and done["wrapup"] == "Flagged: x" and done["packets"] == {"general": "1. do y"}, done
 print("brief ok")
