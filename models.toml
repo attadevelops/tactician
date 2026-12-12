@@ -1,0 +1,30 @@
+# Tested 2026-12-11 for tool use, screen images and a Tactician-sized prompt via OpenRouter. Edit freely.
+[[openrouter]]
+id = "google/gemini-4-neon"
+label = "Gemini 4 Neon"
+note = "smartest; intel 62; $3/$15 per M"
+
+[[openrouter]]
+id = "google/gemini-4-hydrogen"
+label = "Gemini 4 Hydrogen"
+note = "Sonnet-level, cheaper; intel 54; $1.5/$7.5"
+
+[[openrouter]]
+id = "moonshotai/kimi-k3.1-pro"
+label = "Kimi K3.1 Pro"
+note = "best value, open weights; intel 47; $0.25/$8.1"
+
+[[openrouter]]
+id = "minimax/minimax-m4"
+label = "MiniMax M4"
+note = "fast, cheap; intel 47; $0.8/$3.1"
+
+[[openrouter]]
+id = "qwen/qwen4-max"
+label = "Qwen4 Max"
+note = "intel 43; $1.43/$4.28"
+
+[[openrouter]]
+id = "z-ai/glm-5.4"
+label = "GLM-5.4"
+note = "open weights; intel 42; $1.4/$4.4"

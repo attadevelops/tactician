@@ -6,7 +6,7 @@ been doing. It warns you before you say something that contradicts the contract 
 agenda, lists what you committed to, and writes a wrap-up and per-project action packets when the call ends.
 
 Muesli (<https://github.com/muesli-hq/muesli>) records and transcribes the call locally. Tactician tails Muesli's live
-transcript rows (read-only) into one long-lived headless Claude Code session per call, with read access to the project
+transcript rows (read-only) into a headless Claude Code session, with read access to the project
 you name. Requirements: an Apple Silicon Mac, Muesli, Claude Code signed in with your own subscription, Python 3.11+
 (stdlib only), and optionally SwiftBar for the menu bar item.
 
@@ -167,13 +167,18 @@ The `tactician-review` skill (`skills/tactician-review/`, link it into `~/.claud
 collects your verdicts into an eval file, folds repeated failures into the prompt behind a judged replay, and runs the
 tenant's post-call steps.
 
-## Other models (OpenRouter)
+## Switching models during a call
 
-`tactician <project> --provider openrouter --model <openrouter model id>` runs the same Claude Code session against
-OpenRouter's Anthropic-compatible endpoint, every alias mapped to that one model. The key comes from `OPENROUTER_API_KEY`
-or `~/secrets/openrouter-tactician.env` (`TACTICIAN_OPENROUTER_ENV` overrides the path). Pick a model whose catalog entry
-lists `tools`; the cost the board shows is Claude Code's estimate and is wrong for non-Anthropic models, so read
-OpenRouter's Activity page instead. Everything the call sees (transcript, screen, project files) goes to OpenRouter.
+The top of the board shows the active model and provider during live calls and replays. Sonnet, Opus and Haiku
+switch in place on the Claude subscription and keep the session's context. The picker waits for Claude Code to confirm.
+Changing providers or switching between OpenRouter models starts a new session with the transcript so far, the current
+board and pending Wrong marks. The board stays up while the new model takes about one turn to catch up.
+
+OpenRouter options appear when `OPENROUTER_API_KEY` is set or the key is in `~/secrets/openrouter-tactician.env`
+(`TACTICIAN_OPENROUTER_ENV` overrides the path). Edit `models.toml` to change the shortlist, or pick **Other OpenRouter
+model…** to enter a model ID. You can also start there with `--provider openrouter --model <model id>`. OpenRouter receives
+the transcript and any screens or project context the model is given. The run log reports the key's usage since the first
+OpenRouter start when usage is available. Codex is planned as a separate runtime in phase 2.
 
 ## Evals
 

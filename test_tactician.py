@@ -42,6 +42,8 @@ def fake(ended=False):
     s.items, s.n_say, s.n_agenda, s.n_commit, s.events, s.items_log, s.cond = {}, 0, 0, 0, [], FakeOut(), threading.Condition()
     s.pending, s.screen, s.look, s.closed = [], None, False, threading.Event()
     s.rec, s.title = {"state": "recording", "since": "", "can_start": False}, "proj call"
+    s.change = None
+    s.model_status = {"provider": "anthropic", "model": "sonnet", "available": True}
     return s
 s = fake()
 s._note("..."); s._note("  "); assert s.log.lines == [], "silence must be suppressed"
@@ -86,7 +88,7 @@ assert (s.items["a3"]["rank"], s.items["a1"]["rank"]) == (1, 2) and [e["id"] for
 s._note('{"agenda": [{"id": "a2", "rank": 1}]}')
 assert "done" not in s.items["a2"] and [s.items[i]["rank"] for i in ("a2", "a3", "a1")] == [1, 2, 3], s.items
 # The user's direct questions: typed in the console, or typed or clicked on the board
-sent = []; s.send = lambda text, label=None, priority=None, image=None: sent.append((text, label) + ((image,) if image else ())) or True
+sent = []; s.send = lambda text, label=None, priority=None, image=None, batch="": sent.append((text, label) + ((image,) if image else ())) or True
 assert s.ask("  is it   in the SOW? ") and sent[-1] == ("[USER] is it in the SOW?", "you asked: is it in the SOW?"), sent
 assert s.ask("", "s3", "Quick Search\n backend built") and sent[-1][0] == '[USER] About s3 "Quick Search backend built": more detail, the facts behind it'
 assert not s.ask("   ") and len(sent) == 2
@@ -108,6 +110,11 @@ assert not s.mark("a3", "maybe") and not s.mark("nope", "wrong") and len(s.pendi
 s._note('{"say": [{"lines": ["Cost is 4 cents"], "importance": 1}]}'); s.mark(f"s{s.n_say}", "wrong", " cost is  3.5 cents now ")
 assert s.pending.pop() == f'[WRONG] Alex marked s{s.n_say} wrong: "Cost is 4 cents" His reason: cost is 3.5 cents now', s.pending
 s.show_transcript = False
+s.transcript = []
+def record_slice(turn):
+    message = s._turn_message(turn, s.board_line())["message"]["content"]
+    sent.append((message[0]["text"] if turn.image else message, None, turn.image))
+s._enqueue = record_slice
 assert s.send_transcript([{"timestamp_label": "10:00:00", "speaker": "You", "text": "hi"}])
 assert sent[-1][0].startswith(f'[10:00:00] You: hi\n[WRONG] Alex marked {sid} wrong: "Pat gets it Friday"\n[BOARD] ') and s.pending == [], sent[-1]
 s._note('{"look": true}'); assert s.look  # the model asks to see the screen
@@ -170,7 +177,8 @@ assert b"board/index.html" in urllib.request.urlopen(url, timeout=2).read() or l
 r = urllib.request.urlopen(url + "events", timeout=1); first = r.readline().decode()
 assert first.startswith("data: ") and '"s1"' in first and '"add"' in first, first
 r.readline()  # the blank line that ends the snapshot event
-assert '"kind": "rec"' in r.readline().decode(); r.readline()  # the snapshot ends with Muesli's recording state
+assert '"kind": "rec"' in r.readline().decode(); r.readline()
+assert '"kind": "model"' in r.readline().decode(); r.readline()  # the active model is in the snapshot too
 try:
     extra = r.readline()
 except TimeoutError:
@@ -191,6 +199,15 @@ assert http("ask", {"token": "nope", "q": "x"}) == 403 and http("ask", {"token":
 assert http("ask", {"token": la.BoardHandler.token, "q": "x"}, host="evil.example:8790") == 403 and http("", host="evil.example") == 403
 assert not asked
 assert http("ask", {"token": la.BoardHandler.token, "q": "why", "id": "s1", "text": "t"}) == 204 and asked == [("why", "s1", "t")], asked
+models_url = "models?token=" + la.BoardHandler.token
+assert http("models") == 403 and http(models_url, host="evil.example:8790") == 403
+switches = []; s.switch_model = lambda p, m: switches.append((p, m)) or True
+change = {"provider": "anthropic", "model": "opus"}
+assert http("model", {"token": "nope", **change}) == 403
+assert http("model", {"token": la.BoardHandler.token, **change}, host="evil.example:8790") == 403 and not switches
+assert http("model", {"token": la.BoardHandler.token, **change}) == 204 and switches == [("anthropic", "opus")]
+s.switch_model = lambda *_: 409
+assert http("model", {"token": la.BoardHandler.token, **change}) == 409
 s.mark = lambda iid, verdict, note="": verdict in ("done", "wrong")
 assert http("mark", {"token": la.BoardHandler.token, "id": "s1", "verdict": "wrong"}) == 204
 assert http("mark", {"token": "nope", "id": "s1", "verdict": "wrong"}) == 403 and http("other", {"token": la.BoardHandler.token}) == 403
@@ -272,19 +289,262 @@ class FakeP:
     stdin = FakeOut(); stdin.close = lambda: None
     def poll(self): return None
     def wait(self, timeout=None): return 0
-s3 = fake(); s3.post = []; s3.p, s3.lock, s3.stderr, s3.out = FakeP(), threading.Lock(), FakeOut(), s3.log.write
+s3 = fake(); s3.post = []; s3.stderr, s3.out = FakeOut(), s3.log.write
+s3.active = la.Child(FakeP(), "openrouter", "custom/id", session_id="x", turns=1)
+s3.children = [s3.active]
+s3.active.reader = threading.Thread(); s3.active.reader.start()
 s3.stderr.close = s3.items_log.close = lambda: None
-s3.archive, s3.header, s3.turns, s3.cost, s3.cwd, s3.session_id = la.MEETINGS_DIR / "rv" / "2026-10-19-1130.md", "# call", 1, 0.0, tmp, "x"
+s3.archive, s3.header, s3.cwd = la.MEETINGS_DIR / "rv" / "2026-10-19-1130.md", "# call", tmp
 s3.openrouter_key, s3.openrouter_start = "test-key", 1.0
 s3._ask_after = lambda msg, *a: "## general\n1. do y" if msg.startswith("[PACKETS]") else "Flagged: x"
 la.time.sleep, sleep = (lambda *_: None), la.time.sleep
 with patch.object(la, "openrouter_usage", return_value=1.25):
     s3.finish()
 la.time.sleep = sleep
-assert f" done: 1 turns, OpenRouter $0.250 (usage can lag about a minute); resume with: cd {tmp} && claude --resume x" in s3.log.lines[-1]
+assert f" done: 1 turns, OpenRouter $0.250 (usage can lag about a minute); resume with: cd {tmp} && ANTHROPIC_BASE_URL=" in s3.log.lines[-1]
+assert "ANTHROPIC_BASE_URL=https://openrouter.ai/api" in s3.log.lines[-1]
+assert " claude --resume x" in s3.log.lines[-1] and "test-key" not in s3.log.lines[-1]
 done = s3.events[-1]
 assert done["kind"] == "rec" and done["state"] == "done" and done["wrapup"] == "Flagged: x" and done["packets"] == {"general": "1. do y"}, done
 print("brief ok")
+
+# Model list reads the same key as provider_env, with no network or real Claude.
+from queue import Queue
+keyfile = tmp / "openrouter.env"
+with patch.dict(os.environ, {"OPENROUTER_API_KEY": "", "TACTICIAN_OPENROUTER_ENV": str(keyfile)}):
+    assert la.openrouter_key() is None and list(la.model_choices()) == ["anthropic"]
+    assert [m["id"] for m in la.model_choices()["anthropic"]] == ["sonnet", "opus", "haiku"]
+    assert list(json.load(urllib.request.urlopen(url + models_url, timeout=2))) == ["anthropic"]
+    keyfile.write_text('export OPENROUTER_API_KEY="file-key"\n')
+    assert la.provider_env("openrouter", "any/id")["ANTHROPIC_AUTH_TOKEN"] == "file-key"
+    shortlist = json.load(urllib.request.urlopen(url + models_url, timeout=2))["openrouter"]
+    assert [m["id"] for m in shortlist] == [
+        "google/gemini-4-neon", "google/gemini-4-hydrogen", "moonshotai/kimi-k3.1-pro",
+        "minimax/minimax-m4", "qwen/qwen4-max", "z-ai/glm-5.4",
+    ] and all(m["label"] and m["note"] for m in shortlist)
+    invalid = tmp / "models.toml"
+    with patch.object(la, "MODELS_FILE", invalid):
+        for source in ("[openrouter]\nid = 'bad'\n", "[[openrouter]]\nid = 123\n", "openrouter = ['bad']",
+                       "[[openrouter]]\nid = 'test/model'\nnote = 2026-12-11"):
+            invalid.write_text(source)
+            assert la.model_choices()["openrouter"] == []
+    with patch.dict(os.environ, {"OPENROUTER_API_KEY": "env-key"}):
+        assert la.openrouter_key() == "env-key"
+
+
+class StreamP(FakeP):
+    def __init__(self, cmd, **opts):
+        self.cmd, self.opts = cmd, opts
+        self.input, self.output = Queue(), Queue()
+        self.stdin = FakeOut()
+        self.stdin.write = lambda line: self.input.put(json.loads(line))
+        self.stdin.close = self.close
+        self.stdout = self
+        self.returncode = None
+        self.exit = threading.Event()
+        self.final_cost = None
+
+    def __iter__(self):
+        return iter(self.output.get, None)
+
+    def emit(self, **event):
+        self.output.put(json.dumps(event))
+
+    def close(self):
+        if self.returncode is None:
+            self.returncode = 0
+            self.emit(type="assistant", message={"content": [{"type": "text", "text": '{"done":["a1"]}'}]})
+            if self.final_cost is not None:
+                self.result(cost=self.final_cost)
+            self.output.put(None)
+            self.exit.set()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self.exit.wait(timeout):
+            raise la.subprocess.TimeoutExpired(self.cmd, timeout)
+        return self.returncode
+
+    terminate = kill = close
+
+    def result(self, text=None, cost=0, error=False):
+        if text:
+            self.emit(type="assistant", message={"content": [{"type": "text", "text": text}]})
+        self.emit(type="result", subtype="error_during_execution" if error else "success", is_error=error, total_cost_usd=cost)
+
+    def message(self):
+        return self.input.get(timeout=2)["message"]["content"]
+
+
+def switch(session, provider, model):
+    t = threading.Thread(target=session.switch_model, args=(provider, model), daemon=True)
+    t.start()
+    return t
+
+
+def joined(t):
+    t.join(2)
+    assert not t.is_alive()
+
+
+started = Queue()
+def spawn(*args, **kw):
+    child = StreamP(*args, **kw)
+    started.put(child)
+    return child
+
+
+with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \
+        patch.object(la.subprocess, "Popen", side_effect=spawn), patch.object(la, "openrouter_usage", side_effect=[1., 1.25]) as usage:
+    la.LOG_DIR.mkdir(exist_ok=True)
+    session = la.Session(tmp / "proj", "sonnet", "medium", "test-picker", FakeOut(), False, before="2026-12-11")
+    p = started.get(timeout=2)
+    assert session.switch_model("openrouter", "-x") is False and started.empty()
+    t = switch(session, "anthropic", "opus")
+    request = p.input.get(timeout=2)
+    assert request == {"type": "control_request", "request_id": request["request_id"],
+                       "request": {"subtype": "set_model", "model": "opus"}}
+    assert session.model_status["switching"] == "anthropic/opus" and session.model_status["model"] == "sonnet"
+    p.emit(type="control_response", response={"subtype": "success", "request_id": "unrelated"})
+    p.emit(type="control_response", response={"subtype": "success", "request_id": request["request_id"]})
+    joined(t)
+    assert session.active.p is p and session.model_status["model"] == "opus" and p.poll() is None
+    with patch.object(la, "SWITCH_TIMEOUT", 0.05):
+        t = switch(session, "anthropic", "haiku")
+        request = p.input.get(timeout=2)
+        joined(t)
+    assert session.model_status["model"] == "opus" and "timed out" in session.model_status["error"]
+    p.emit(type="control_response", response={"subtype": "success", "request_id": request["request_id"]})
+    with session.cond:
+        assert session.cond.wait_for(lambda: session.model_status["model"] == "haiku", timeout=2)
+    assert session.model_status["available"]
+
+    full_note = "Full board text carries on beyond the first six words"
+    session._note(json.dumps({"agenda": [{"id": "a1", "text": "Talk about search"}],
+                              "say": [{"lines": ["Wrong date"]}], "note": [{"lines": [full_note]}]}))
+    session.send_transcript(rows[:2])
+    assert la.format_batch(rows[:2]) in p.message()
+    p.result(cost=0.01)
+    session.mark("s1", "wrong", "corrected")
+    wrong = session.pending[0]
+    t = switch(session, "openrouter", "bad/id")
+    bad = started.get(timeout=2)
+    handoff = bad.message()
+    assert handoff.startswith("[HANDOFF]") and la.format_batch(rows[:2]) in handoff and full_note in handoff
+    assert handoff.count(wrong) == 1 and p.poll() is None and bad.opts["cwd"] == p.opts["cwd"]
+    assert p.cmd[p.cmd.index("--append-system-prompt") + 1] == bad.cmd[bad.cmd.index("--system-prompt") + 1]
+    assert bad.opts["env"]["ENABLE_TOOL_SEARCH"] == "false" and bad.opts["env"]["ANTHROPIC_MODEL"] == "bad/id"
+    assert session.switch_model("anthropic", "opus") == 409
+    assert session.ask("what about search?") and p.message().startswith("[USER] what about search?")
+    bad.result('{"done":["a1"]}', error=True)
+    joined(t)
+    assert bad.poll() == 0 and session.active.p is p and session.model_status["available"] and "failed" in session.model_status["error"]
+    assert "done" not in session.items["a1"] and session.pending == [wrong]
+    p.result('{"say":[{"lines":["Old model can answer"]}]}', cost=0.02)
+
+    t = switch(session, "openrouter", "custom/recovery")
+    good = started.get(timeout=2)
+    assert good.message().count(wrong) == 1
+    assert session.ask("answered before switch") and p.message().startswith("[USER] answered before switch")
+    p.result('{"say":[{"lines":["Answer before takeover"]}]}', cost=0.03)
+    session.mark("s2", "wrong", "incorrect context")
+    late_wrong = session.pending[-1]
+    session.send_transcript(rows[2:])
+    old_slice = p.message()
+    assert late_wrong in old_slice and wrong in old_slice
+    p.result(cost=0.04)
+    assert session.ask("answered after switch") and p.message().startswith("[USER] answered after switch")
+    p.emit(type="assistant", message={"content": [{"type": "text", "text": '{"say":[{"lines":["Discard this partial answer"]}]}'}]})
+    p.final_cost = 0.06
+    good.result('{"note":[{"lines":["Replacement caught up"]}]}', cost=0.05)
+    joined(t)
+    replay = good.message()
+    assert la.format_batch(rows[2:]) in replay and late_wrong in replay and wrong not in replay
+    good.result(cost=0.055)
+    assert good.message().startswith("[USER] answered after switch")
+    good.result('{"say":[{"lines":["Answer after takeover"]}]}', cost=0.06)
+    with session.cond:
+        assert session.cond.wait_for(lambda: not session.active.queue, timeout=2)
+    visible = [e["lines"][0] for e in session.events if e["kind"] == "add"]
+    assert visible.count("Answer before takeover") == visible.count("Answer after takeover") == 1
+    assert "Discard this partial answer" not in visible and good.input.empty() and not session.pending
+    good.close()
+    with session.cond:
+        assert session.cond.wait_for(lambda: not session.model_status["available"], timeout=2)
+    session.send_transcript(rows[:1])
+    t = switch(session, "anthropic", "sonnet")
+    last = started.get(timeout=2)
+    handoff = last.message()
+    assert handoff.count(la.format_batch(rows[:1])) == 2
+    assert all(la.format_batch(batch) in handoff for batch in (rows[:2], rows[2:]))
+    last.emit(type="system", subtype="init", session_id="new-session")
+    last.result(cost=0.02)
+    joined(t)
+    assert last.input.empty()
+    with patch.object(la.time, "sleep"):
+        session.finish(wrapup=False)
+    assert [c.args for c in usage.call_args_list] == [("test-key",), ("test-key",)]
+    assert " done: 10 turns, OpenRouter $0.250 (usage can lag about a minute), est. $0.080; resume with: cd " in session.log.lines[-1], session.log.lines[-1]
+    assert session.log.lines[-1].endswith(" && claude --resume new-session\n")
+
+# Cancellation also releases a replacement blocked on stdin while the old child writes both wrap-up replies.
+with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch.object(la, "CLAUDE_BIN", "claude-fake"), \
+        patch.object(la, "openrouter_usage", return_value=None), patch.object(la.time, "sleep"):
+    for ending in (False, True):
+        writing = threading.Event()
+
+        def spawn_blocked(*args, **kw):
+            child = StreamP(*args, **kw)
+            if kw["env"].get("ANTHROPIC_MODEL") == "blocked/model":
+                def block(_line):
+                    writing.set()
+                    assert child.exit.wait(2)
+                    raise BrokenPipeError()
+                child.stdin.write = block
+            started.put(child)
+            return child
+
+        with patch.object(la.subprocess, "Popen", side_effect=spawn_blocked):
+            session = la.Session(tmp / "proj", "sonnet", "medium", f"test-cancel-{ending}", FakeOut(), False, before="2026-12-11")
+            session.archive = tmp / f"wrap-{ending}.md"
+            old = started.get(timeout=2)
+            t = switch(session, "openrouter", "blocked/model")
+            blocked = started.get(timeout=2)
+            assert writing.wait(2)
+            session._note('{"say":[{"lines":["Correct this before wrapping"]}]}')
+            assert session.mark("s1", "wrong")
+            mark = session.pending[0]
+            if ending:
+                with patch.object(la.os, "kill") as kill:
+                    assert session.stop()
+                    worker = threading.Thread(target=session.finish, kwargs={"timeout": 2}, daemon=True)
+                    worker.start()
+                    request = old.message()
+                    assert request.startswith("[MEETING ENDED]") and mark in request
+                    old.result("Flagged: x")
+                    assert old.message().startswith("[PACKETS]")
+                    old.result("## general\n1. do y")
+                    joined(worker)
+                    assert session.archive.read_text().strip() == "Flagged: x"
+                    assert kill.called
+            else:
+                assert session.checkpoint()
+                request = old.message()
+                assert request.startswith("[WRAP-UP SO FAR]") and mark in request
+                assert session.switch_model("anthropic", "opus") == 409
+                old.result("Flagged: x")
+                assert old.message().startswith("[PACKETS]")
+                old.result("## general\n1. do y")
+                with session.cond:
+                    assert session.cond.wait_for(lambda: not session.collecting, timeout=2)
+                assert session.events[-1]["packets"] == {"general": "1. do y"}
+                session.finish(wrapup=False)
+            joined(t)
+            assert blocked.exit.is_set() and session.active.p is old
+            assert "OpenRouter est. $0.000" in session.log.lines[-1] and "--resume None" not in session.log.lines[-1]
+print("model picker ok")
 
 # replay source: a past run's log (indented transcript lines only; colour codes, notes and status lines dropped)
 (tmp / "tactician-proj-20261008-094811.md").write_text(
@@ -393,7 +653,7 @@ s.pending = []
 assert poll() and s.pending == ["[CHAT] New in the meeting chat:\n(Hi)\nSam\ndoes it post?"], s.pending
 assert not poll()
 # a chat-only slice goes out with no transcript; chat items wait CHAT_AGE, are marked (chat) for the model, never answers
-sent = []; s.send = lambda text, label=None, priority=None, image=None: sent.append(text) or True
+sent = []; s._enqueue = lambda turn: sent.append(s._turn_message(turn, s.board_line())["message"]["content"])
 assert s.send_transcript([]) and sent[-1].startswith("[CHAT] New in the meeting chat:\n(Hi)") and not getattr(s, "heard", False), sent
 s._note('{"note": [{"lines": ["Sam asked: does it post?", "No: it drafts, you post"], "chat": true, "source": "chat 10:05"}]}')
 q = f"s{s.n_say}"; s.items[q]["born"] -= 1800; s.expire()

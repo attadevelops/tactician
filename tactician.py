@@ -31,6 +31,8 @@ import tomllib
 import urllib.parse
 import urllib.request
 import uuid
+from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -900,7 +902,8 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
         /stop {token}: the board's End button. /record {token}: the banner's Start recording button.
         /send {token, lane, items}: ticked action items to that lane's session (409 and the reason when not sent).
         /prompt {token, lane, items}: the same handoff as text, for Copy. /close {token}: the board closed after the call.
-        /wrapup {token}: the wrap-up and packets so far, while the call goes on."""
+        /wrapup {token}: the wrap-up and packets so far, while the call goes on.
+        /model {token, provider, model}: switch models; progress and errors go to /events."""
         try:
             d = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 8000)))
         except ValueError:
@@ -911,6 +914,7 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
                "/stop": lambda: self.session.stop(),
                "/send": lambda: self.session.send_items(get("lane"), get("items")),
                "/wrapup": lambda: self.session.checkpoint(),
+               "/model": lambda: self.session.switch_model(get("provider"), get("model")),
                "/close": lambda: self.session.closed.set() or True,
                "/record": lambda: self.session.rec["can_start"] and start_recording(self.session.title)}.get(self.path)
         allowed = (act or self.path == "/prompt") and self._local() and isinstance(d, dict) and secrets.compare_digest(
@@ -925,14 +929,28 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        self.send_response(204 if text else 403)
+        self.send_response(409 if self.path == "/model" and text == 409 else 204 if text else 403)
         self.end_headers()
 
     def do_GET(self):
         if not self._local():
             self.send_error(403)
             return
-        if self.path.split("?")[0] != "/events":
+        path = urllib.parse.urlsplit(self.path)
+        if path.path == "/models":
+            token = urllib.parse.parse_qs(path.query).get("token", [""])[0]
+            if not secrets.compare_digest(token.encode(), self.token.encode()):
+                self.send_error(403)
+                return
+            body = json.dumps(model_choices()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.path != "/events":
             body = BOARD_HTML.read_bytes().replace(b"__TACTICIAN_TOKEN__", self.token.encode()) if BOARD_HTML.exists() else b"board/index.html missing"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -947,10 +965,12 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
         s = self.session
         with s.cond:  # snapshot and cursor together: the stream continues where the snapshot stands, no history replay
             snap, seq = list(s.items.values()), len(s.events)
+            model = s.model_status
         try:
             for i in snap:  # snapshot: what is open now
                 self._emit({"seq": 0, "ts": now(), "kind": {"say": "add"}.get(i["pane"], i["pane"]), **i})
             self._emit({"seq": 0, "ts": now(), "kind": "rec", **s.rec})
+            self._emit({"seq": 0, "ts": now(), "kind": "model", **model})
             while True:
                 with s.cond:
                     s.cond.wait_for(lambda: len(s.events) > seq, timeout=15)
@@ -1049,17 +1069,60 @@ class Prompter:
 
 # ---------------------------------------------------------------- Claude session
 MAX_REPLY_TOKENS = 8000  # thinking counts against it too; wrap-ups and packets fit well under it
+CLAUDE_MODELS = ("sonnet", "opus", "haiku")
+SWITCH_TIMEOUT = 120
+OPENROUTER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:~-]{0,249}")
+MODELS_FILE = Path(__file__).resolve().with_name("models.toml")
+
+
+def openrouter_keyfile():
+    return Path(os.environ.get("TACTICIAN_OPENROUTER_ENV", Path.home() / "secrets/openrouter-tactician.env"))
+
+
+OPENROUTER_KEY_PATTERN = r"""OPENROUTER_API_KEY=["']?([^\s"']+)"""
+
+
+def openrouter_key():
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if key:
+        return key
+    try:
+        m = re.search(OPENROUTER_KEY_PATTERN, openrouter_keyfile().read_text())
+    except (OSError, UnicodeError):
+        return None
+    return m.group(1) if m else None
+
+
+def model_choices():
+    choices = {"anthropic": [{"id": m, "label": m.capitalize()} for m in CLAUDE_MODELS]}
+    if openrouter_key():
+        try:
+            models = tomllib.loads(MODELS_FILE.read_text()).get("openrouter", [])
+        except (OSError, ValueError):
+            models = []
+        if not isinstance(models, list) or not all(
+            isinstance(m, dict) and isinstance(m.get("id"), str)
+            and all(isinstance(m.get(k, ""), str) for k in ("label", "note")) for m in models
+        ):
+            models = []
+        choices["openrouter"] = [{"id": m["id"], "label": m.get("label", m["id"]), "note": m.get("note", "")}
+                                 for m in models]
+    return choices
+
 
 def provider_env(provider, model):
-    """Environment for the claude process. openrouter: the same Claude Code, pointed at OpenRouter's Anthropic-compatible
-    endpoint, with every alias (sonnet, opus, haiku, subagents) mapped to the one OpenRouter model id."""
+    """OpenRouter maps every Claude Code alias (including subagents) to the selected model."""
     if provider != "openrouter":
         return {}
-    keyfile = Path(os.environ.get("TACTICIAN_OPENROUTER_ENV", Path.home() / "secrets/openrouter-tactician.env"))
-    m = re.search(r"OPENROUTER_API_KEY=[\"']?([^\s\"']+)", keyfile.read_text() if keyfile.exists() else "")
-    key = os.environ.get("OPENROUTER_API_KEY") or (m and m.group(1))
+    if not OPENROUTER_ID.fullmatch(model):
+        sys.exit("Invalid OpenRouter model ID")
+    key = openrouter_key()
     if not key:
-        sys.exit(f"--provider openrouter needs OPENROUTER_API_KEY in the environment or in {keyfile}")
+        sys.exit(f"--provider openrouter needs OPENROUTER_API_KEY in the environment or in {openrouter_keyfile()}")
+    return openrouter_env(model, key)
+
+
+def openrouter_env(model, key):
     return {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": "",
             "ANTHROPIC_MODEL": model, "ANTHROPIC_SMALL_FAST_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
@@ -1078,11 +1141,59 @@ def openrouter_usage(key):
         return None
 
 
+@dataclass
+class Turn:
+    text: str = ""
+    priority: str = None
+    image: bytes = None
+    batch: str = ""
+    tail: tuple = ()
+    seq: int = 0
+    reply: str = ""
+    done: bool = False
+
+    @property
+    def question(self):
+        return self.text.startswith("[USER]")
+
+
+@dataclass
+class Child:
+    p: subprocess.Popen
+    provider: str
+    model: str
+    queue: deque = field(default_factory=deque)
+    failed_inputs: list = field(default_factory=list)
+    texts: list = field(default_factory=list)
+    session_id: str = None
+    rate_status: str = "allowed"
+    turns: int = 0
+    cost: float = 0.0
+    busy: bool = False
+    closed: bool = False
+    stopping: bool = False
+    control_id: str = None
+    control_model: str = None
+    control_message: dict = None
+    reader: threading.Thread = None
+
+
+@dataclass
+class ModelSwitch:
+    target: str
+    replacement: Child = None
+    control_id: str = None
+    result: str = None
+    cancelled: bool = False
+    slices: list = field(default_factory=list)
+
+
 class Session:
     collecting = False  # a Wrap Up during the call: plain-text replies are its wrap-up and packets
     def __init__(self, project, model, effort, name, log, show_transcript, before=None, pinned=None, chat=False, provider="anthropic"):
         if not CLAUDE_BIN:
             sys.exit("claude binary not found")
+        overrides = provider_env(provider, model)
         context, add_dirs, brief = load_context(project)
         if not any(str(project) == d or str(project).startswith(d + os.sep) for d in add_dirs):
             add_dirs.append(str(project))  # a project outside the map's folders gets its own CLAUDE.md loaded
@@ -1101,18 +1212,12 @@ class Session:
         self.brief_seen = {}
         brief_news(self.brief_seen, self.brief_files)
         allow, lookup = (None, "") if before else lookup_prompt()  # a replay cannot ask today's truth about a past call
-        prompt = PROMPT.replace("{root}", str(project)).replace("{user}", USER) + (
+        self.prompt = PROMPT.replace("{root}", str(project)).replace("{user}", USER) + (
             "\n\n" + CHAT_PROMPT.replace("{user}", USER) if chat else "") + ("\n\n" + context if context else "") + (
             "\n\n" + lookup if lookup else "") + (
             "\n\n[PROJECT DIGEST] The CLAUDE.md of the folders you can read, as of this call.\n" + digest if digest else "") + (
             "\n\n[PRE-MEETING BRIEF] Gathered before the call: the last call's wrap-up and recent work. Use it when it answers something; never restate it.\n" + brief if brief else "")
-        cmd = [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose", "--model", model, "--effort", effort, "--permission-mode", "dontAsk",
-               "--setting-sources", "project", "--strict-mcp-config", "--max-turns", "12",
-               "--settings", json.dumps(DENY_SETTINGS), "--name", name,
-               "--system-prompt" if provider == "openrouter" else "--append-system-prompt", prompt]
-        # openrouter: Tactician's prompt replaces Claude Code's own, whose security-policy paragraph Gemini's filter blocked
-        cmd += ["--tools", *TOOLS, "--allowedTools", *ALLOWED_TOOLS, *([allow] if allow else []), "--disallowedTools", "Edit", "Write", "--add-dir", *add_dirs]
+        self.effort, self.name, self.allow, self.add_dirs = effort, name, allow, add_dirs
         # Lean context: the session runs from an empty directory under /private/tmp, so the project's own CLAUDE.md, rules,
         # hooks and skills are not auto-discovered (37k tokens per turn in one large project, used by no note in a measured call); the
         # digest reaches it through the prompt above, not through add-dir loading. A cwd under ~ would load ~/AGENTS.md.
@@ -1126,24 +1231,215 @@ class Session:
         self.screen, self.look = None, False  # (title, jpeg) for the next slice; the model asked for a fresh look
         self.rec = {"state": "waiting", "since": now(), "can_start": False}  # Muesli: waiting, recording, stalled or ended
         self.post = []  # plain-text replies after [MEETING ENDED]: the wrap-up, then the packets
-        self.session_id = None
-        self.cost = 0.0
-        self.turns = 0
-        self.rate_status = "allowed"
         self.stderr = open(LOG_DIR / (name + ".stderr.log"), "w")
         self.items, self.n_say, self.n_agenda, self.n_commit, self.events = {}, 0, 0, 0, []  # the board: say, agenda, commit items by id
         self.pending = []  # the user's [WRONG] marks, sent with the next slice
         self.items_log = open(LOG_DIR / (name + ".items.jsonl"), "w")  # every board event, for the page and the evals
         self.cond = threading.Condition()  # wakes the page's event stream; its (reentrant) lock guards self.items across threads
+        self.model_status = {"provider": provider, "model": model, "available": True}
+        self.change = None
+        self.children, self.transcript = [], []
+        self.input_seq = 0
+        self.call_context = ""
+        self.openrouter_key = self.openrouter_start = None
+        self.active = self._start(provider, model, overrides)
+        with self.cond:
+            self._watch(self.active)
+
+    def _start(self, provider, model, overrides, change=None):
+        # OpenRouter replaces Claude Code's prompt, whose security-policy paragraph Gemini's filter blocked.
+        cmd = [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--model", model, "--effort", self.effort, "--permission-mode", "dontAsk",
+               "--setting-sources", "project", "--strict-mcp-config", "--max-turns", "12",
+               "--settings", json.dumps(DENY_SETTINGS), "--name", self.name,
+               "--system-prompt" if provider == "openrouter" else "--append-system-prompt", self.prompt,
+               "--tools", *TOOLS, "--allowedTools", *ALLOWED_TOOLS, *([self.allow] if self.allow else []),
+               "--disallowedTools", "Edit", "Write", "--add-dir", *self.add_dirs]
         # A reply is a few hundred tokens of JSON; on 2026-12-04 one reply degenerated into ~128k lines of "..." and the
         # board went silent for ten minutes of a job interview. The cap bounds a runaway to about a minute.
-        env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS), **provider_env(provider, model)}
-        self.openrouter_key = env["ANTHROPIC_AUTH_TOKEN"] if provider == "openrouter" else None
-        self.openrouter_start = openrouter_usage(self.openrouter_key) if self.openrouter_key else None
-        self.p = subprocess.Popen(cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=self.stderr, text=True, bufsize=1, env=env)
-        self.lock = threading.Lock()
-        threading.Thread(target=self._reader, daemon=True).start()
+        env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_REPLY_TOKENS),
+               **overrides}
+        first_key = overrides.get("ANTHROPIC_AUTH_TOKEN") if not self.openrouter_key else None
+        start = openrouter_usage(first_key) if first_key else None
+        with self.cond:
+            if change and change.cancelled:
+                return None
+            stderr = os.dup(self.stderr.fileno())
+        try:
+            p = subprocess.Popen(cmd, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=stderr, text=True, bufsize=1, env=env)
+        finally:
+            os.close(stderr)
+        with self.cond:
+            if first_key:
+                self.openrouter_key, self.openrouter_start = first_key, start
+        return Child(p, provider, model)
+
+    def _watch(self, child):
+        if not self.ended:
+            self.children.append(child)
+        child.reader = threading.Thread(target=self._reader, args=(child,), daemon=True)
+        child.reader.start()
+        threading.Thread(target=self._writer, args=(child,), daemon=True).start()
+
+    def switch_model(self, provider, model):
+        model = model.strip()
+        with self.cond:
+            if self.change or self.collecting:
+                return 409
+            if provider == "anthropic":
+                if model not in CLAUDE_MODELS:
+                    return False
+            elif provider != "openrouter" or not OPENROUTER_ID.fullmatch(model):
+                return False
+            if self.ended or self.stop_asked or self.rec["state"] in ("ended", "done"):
+                return False
+            old = self.active
+            available = self._available(old)
+            if available and not old.control_id and (provider, model) == (old.provider, old.model):
+                self._model_event(provider, model, True)
+                return True
+            try:
+                overrides = provider_env(provider, model)
+            except SystemExit:
+                self._model_event(old.provider, old.model, available, error="OpenRouter needs an API key")
+                return True
+            change = self.change = ModelSwitch(f"{provider}/{model}")
+            self._model_event(old.provider, old.model, available, switching=change.target)
+            in_place = available and not old.control_id and provider == old.provider == "anthropic"
+            if in_place:
+                change.control_id = old.control_id = str(uuid.uuid4())
+                old.control_model = model
+                old.control_message = {"type": "control_request", "request_id": old.control_id,
+                                       "request": {"subtype": "set_model", "model": model}}
+                self.cond.notify_all()
+
+        replacement, retire = None, None
+        try:
+            if not in_place:
+                replacement = self._start(provider, model, overrides, change)
+                if replacement is None:
+                    return True
+                with self.cond:
+                    change.replacement = replacement
+                    self._watch(replacement)
+                    if not change.cancelled:
+                        cutoff = self.input_seq
+                        transcript, context = list(self.transcript), self.call_context
+                        board = self.board_line(full=True) or "[BOARD] say: none; agenda: none"
+                        marks = [m for turn in (*old.failed_inputs, *old.queue) for m in turn.tail if m.startswith("[WRONG]")]
+                        marks += [m for m in self.pending if m.startswith("[WRONG]")]
+                if not change.cancelled:
+                    handoff = ("[HANDOFF] You are taking over a live call mid-way. Use this transcript and the current "
+                               "board to catch up. Reply with the normal board JSON or ... for silence.\n"
+                               + "\n".join([context, "Call transcript so far:", *transcript, board, *marks]))
+                    with self.cond:
+                        if not change.cancelled:
+                            replacement.queue.append(Turn(handoff))
+                            self.cond.notify_all()
+
+            with self.cond:
+                child = old if in_place else replacement
+                self.cond.wait_for(lambda: change.cancelled or change.result is not None or not self._available(child),
+                                   timeout=SWITCH_TIMEOUT)
+                if change.cancelled:
+                    return True
+                error = change.result
+                if not self._available(child):
+                    error = error or "Claude exited while switching"
+                elif error is None:
+                    error = "Claude timed out while switching"
+                if not error and replacement:
+                    self._take_over(old, replacement, change, cutoff, marks)
+                    retire = old
+                    self.out(c("2", f"{now()} model: {change.target} (handoff)"))
+                if error:
+                    self.out(c("31", f"{now()} model: {change.target} (switch error: {error})"))
+                active = self.active
+                self._model_event(active.provider, active.model, self._available(active),
+                                  error=f"Switch to {change.target} failed: {error}" if error else "")
+        except OSError as e:
+            with self.cond:
+                if not change.cancelled:
+                    self._model_event(old.provider, old.model, self._available(old),
+                                      error=f"Switch to {change.target} failed: {e.strerror or type(e).__name__}")
+        finally:
+            try:
+                if retire:
+                    self._stop_child(retire, 0.5)
+                elif replacement:
+                    self._stop_child(replacement, 0.5)
+            finally:
+                with self.cond:
+                    self.change = None
+                    self.cond.notify_all()
+        return True
+
+    def _take_over(self, old, replacement, change, cutoff, marks):
+        included = {id(m) for m in marks}  # match the captured occurrences, even if identical text is marked again
+        self.pending[:] = [m for m in self.pending if id(m) not in included]
+        # Even completed slices after the snapshot belong in the new session. Only unanswered questions follow them.
+        replay = {t.seq: t for t in (*old.failed_inputs, *old.queue, *change.slices)}
+        for seq in sorted(replay):
+            turn = replay[seq]
+            if turn.priority == "later" or turn.text.startswith("[CONTEXT]"):
+                continue
+            if not turn.text:
+                turn = replace(turn, batch=turn.batch if seq > cutoff else "",
+                               tail=tuple(m for m in turn.tail if id(m) not in included))
+                if not (turn.batch or turn.tail or turn.image):
+                    continue
+            replacement.queue.append(turn)
+        old.stopping = True
+        old.queue.clear()
+        old.failed_inputs.clear()
+        self.active = replacement
+        for text in replacement.texts:
+            self._note(text, collect=False)
+        replacement.texts.clear()
+        self.cond.notify_all()
+
+    def _cancel_switch(self):
+        change = self.change
+        if change and self.model_status.get("switching"):
+            change.cancelled = True
+            if change.replacement:
+                change.replacement.stopping = True
+            old = self.active
+            if old.control_message is not None:
+                old.control_message = old.control_id = None
+            self._model_event(old.provider, old.model, self._available(old))
+            self.cond.notify_all()
+
+    @staticmethod
+    def _available(child):
+        return not child.closed and child.p.poll() is None
+
+    def _model_event(self, provider, model, available, **extra):
+        with self.cond:
+            self.model_status = {"provider": provider, "model": model, "available": available, **extra}
+            self.event("model", self.model_status)
+
+    def _stop_child(self, child, timeout):
+        with self.cond:
+            child.stopping = True
+            self.cond.notify_all()
+        # The writer owns stdin. If it is blocked in a write, terminating the child releases the pipe.
+        p = child.p
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        child.reader.join(timeout=2)
+        with self.cond:
+            child.queue.clear()
+            child.failed_inputs.clear()
+            child.texts.clear()
 
     # --- output
     def out(self, line, log_only=False):
@@ -1152,42 +1448,105 @@ class Session:
         self.log.write(line + "\n")
         self.log.flush()
 
-    def _reader(self):
-        for raw in self.p.stdout:
-            try:
-                d = json.loads(raw)
-            except ValueError:
-                continue
-            t, st = d.get("type"), d.get("subtype")
-            if t == "assistant" and d.get("parent_tool_use_id") is None:
-                for b in d["message"].get("content", []):
-                    if b.get("type") == "text":
-                        self._note(b["text"])
-                    elif b.get("type") == "tool_use":
-                        inp = b.get("input", {})
-                        hint = inp.get("command") or inp.get("pattern") or inp.get("query") or inp.get("file_path") or inp.get("url") or ""
-                        self.out(c("2", f"{now()}   ⋯ {b['name']} {str(hint)[:90]}"))
-            elif t == "result":
-                self.turns += 1
-                self.cost = d.get("total_cost_usd", self.cost)
-                if d.get("permission_denials"):
-                    names = ", ".join(x.get("tool_name", "?") for x in d["permission_denials"])
-                    self.out(c("2", f"{now()}   denied: {names}"))
-                if d.get("is_error"):
-                    self.out(c("31", f"{now()} turn error: {d.get('subtype')} {str(d.get('result') or d.get('errors'))[:200]}"))
-            elif t == "system" and st == "init" and self.session_id is None:  # re-emitted per idle turn
-                self.session_id = d.get("session_id")
-                self.out(c("2", f"{now()} session {self.session_id} model={d.get('model')} mode={d.get('permissionMode')}"))
-            elif t == "rate_limit_event":
-                info = d.get("rate_limit_info", {})
-                status = info.get("status", "allowed")
-                if status != self.rate_status:
-                    self.rate_status = status
-                    reset = datetime.fromtimestamp(info.get("resetsAt", 0)).strftime("%a %H:%M") if info.get("resetsAt") else "?"
-                    msg = f"{now()} rate limit {status}: {info.get('rateLimitType')} at {int(100 * info.get('utilization', 0))}%, resets {reset}"
-                    self.out(c("31" if status == "rejected" else "33", msg))
+    def _child_closed(self, child):
+        if child.closed:
+            return
+        child.closed = True
+        if child is self.active and not child.stopping:
+            extra = {"switching": self.change.target} if self.model_status.get("switching") else {}
+            self._model_event(child.provider, child.model, False, error="Claude exited; choose a model to continue", **extra)
+        self.cond.notify_all()
 
-    def _note(self, text):
+    def _reader(self, child):
+        try:
+            for raw in child.p.stdout:
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(d, dict):
+                    with self.cond:
+                        self._read_message(child, d)
+        finally:
+            child.p.stdout.close()
+            with self.cond:
+                self._child_closed(child)
+
+    def _read_message(self, child, d):
+        t, st = d.get("type"), d.get("subtype")
+        active = child is self.active and not child.stopping
+        change = self.change
+        handoff = change and child is change.replacement and not active and not change.cancelled
+        if t == "control_response":
+            r = d.get("response") or d
+            if not (active and child.control_id and isinstance(r, dict) and r.get("request_id") == child.control_id):
+                return
+            error = "" if r.get("subtype") == "success" else "Claude rejected the model change"
+            if not error:
+                child.model = child.control_model
+                self.out(c("2", f"{now()} model: anthropic/{child.model} (in place)"))
+            child.control_id = None
+            if change and change.control_id == r["request_id"] and not change.cancelled and self.model_status.get("switching"):
+                change.result = error
+            else:  # the request can succeed after the picker times out
+                extra = {"switching": change.target} if self.model_status.get("switching") else {}
+                self._model_event(child.provider, child.model, self._available(child), error=error, **extra)
+            self.cond.notify_all()
+        elif t == "assistant" and d.get("parent_tool_use_id") is None and (handoff or active):
+            if handoff and d.get("error") and change.result is None:
+                change.result = f"Claude returned an API error ({d['error']})"
+                self.cond.notify_all()
+                return
+            for b in d.get("message", {}).get("content", []):
+                if b.get("type") == "text":
+                    child.texts.append(b["text"])
+                elif active and b.get("type") == "tool_use":
+                    inp = b.get("input", {})
+                    hint = inp.get("command") or inp.get("pattern") or inp.get("query") or inp.get("file_path") or inp.get("url") or ""
+                    self.out(c("2", f"{now()}   ⋯ {b['name']} {str(hint)[:90]}"))
+        elif t == "result":
+            child.turns += 1
+            child.cost = d.get("total_cost_usd") or child.cost  # the CLI reports a running total per process
+            if active and d.get("permission_denials"):
+                names = ", ".join(x.get("tool_name", "?") for x in d["permission_denials"])
+                self.out(c("2", f"{now()}   denied: {names}"))
+            if active and d.get("is_error"):
+                self.out(c("31", f"{now()} turn error: {st} {str(d.get('result') or d.get('errors'))[:200]}"))
+            if handoff and change.result is None:
+                change.result = f"Claude's first turn failed ({st})" if d.get("is_error") else ""
+            if child.busy and child.queue:
+                turn = child.queue.popleft()
+                if active and d.get("is_error"):
+                    if turn.priority == "later":
+                        self.pending[:0] = turn.tail
+                    elif turn.question or any(m.startswith("[WRONG]") for m in turn.tail):
+                        child.failed_inputs.append(turn)
+                elif active:
+                    n = len(self.post)
+                    for text in child.texts:
+                        self.answering = turn.question
+                        self._note(text, collect=turn.priority == "later")
+                    self.answering = False
+                    turn.reply = "\n".join(self.post[n:])
+                turn.done = True
+            child.busy = False
+            if not handoff:
+                child.texts.clear()
+            self.cond.notify_all()
+        elif t == "system" and st == "init" and child.session_id is None:  # re-emitted per idle turn
+            child.session_id = d.get("session_id")
+            if active:
+                self.out(c("2", f"{now()} session {child.session_id} model={d.get('model')} mode={d.get('permissionMode')}"))
+        elif active and t == "rate_limit_event":
+            info = d.get("rate_limit_info", {})
+            status = info.get("status", "allowed")
+            if status != child.rate_status:
+                child.rate_status = status
+                reset = datetime.fromtimestamp(info.get("resetsAt", 0)).strftime("%a %H:%M") if info.get("resetsAt") else "?"
+                msg = f"{now()} rate limit {status}: {info.get('rateLimitType')} at {int(100 * info.get('utilization', 0))}%, resets {reset}"
+                self.out(c("31" if status == "rejected" else "33", msg))
+
+    def _note(self, text, collect=None):
         text = text.strip()
         if not text or text == SILENCE:
             return
@@ -1197,13 +1556,18 @@ class Session:
             self.out("")
             self.out(c("1;32" if label == "ANSWER" else "1;36", f"{now()} {label}") + "\n" + text)
             self.out("")
-            if self.ended or self.collecting:
+            if collect is None:
+                collect = self.ended or self.collecting
+            if collect:
                 with self.cond:
                     self.post.append(text)
                     self.cond.notify_all()
             return
         with self.cond:
-            self._apply(obj)
+            try:
+                self._apply(obj)
+            except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+                self.out(c("31", f"{now()} malformed board reply"))
 
     def _apply(self, obj):
         says = [it for it in (obj.get("say") or []) if isinstance(it, dict)]
@@ -1275,13 +1639,13 @@ class Session:
 
     # --- the board
     def event(self, kind, data, log=True):
-        e = {"seq": len(self.events) + 1, "ts": now(), "kind": kind, **data}
         with self.cond:
+            e = {"seq": len(self.events) + 1, "ts": now(), "kind": kind, **data}
             self.events.append(e)
             self.cond.notify_all()
-        if log:
-            self.items_log.write(json.dumps(e) + "\n")
-            self.items_log.flush()
+            if log:
+                self.items_log.write(json.dumps(e) + "\n")
+                self.items_log.flush()
 
     def retire(self, iid, why, by=None):
         with self.cond:
@@ -1318,9 +1682,11 @@ class Session:
         """End on the board: interrupt main() as Ctrl-C does, a moment later so the page gets its answer first; main() then
         wraps up if a live call was recording. A wrap-up already under way (the call ended in Muesli) is left to finish."""
         self.closed.set()
-        if not (self.stop_asked or self.ended):
-            self.stop_asked = True
-            threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        with self.cond:
+            if not (self.stop_asked or self.ended):
+                self.stop_asked = True
+                self._cancel_switch()
+                threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
         return True
 
     def handoff(self, lane, items, one_line=False):
@@ -1398,34 +1764,79 @@ class Session:
                       and time.time() - i["born"] > (CHAT_AGE if i.get("chat") else answer_age if i.get("answer") else max_age)]:
                 self.retire(i["id"], "expire")
 
-    def board_line(self):
+    def board_line(self, full=False):
         """What the model is told is on the board, with ids, so it retires instead of re-posting."""
         with self.cond:
             items = list(self.items.values())
-        say = [f'{i["id"]}{" (note)" if i.get("note") else ""}{" (chat)" if i.get("chat") else ""} "{" ".join(" ".join(i["lines"]).split()[:6])}"' for i in items if i["pane"] == "say"]
+        def excerpt(text):
+            return text if full else " ".join(text.split()[:6])
+
+        say = [f'{i["id"]}{" (note)" if i.get("note") else ""}{" (chat)" if i.get("chat") else ""} "{excerpt(" ".join(i["lines"]))}"' for i in items if i["pane"] == "say"]
         ag = sorted((i for i in items if i["pane"] == "agenda"), key=lambda i: i["rank"])
         agenda = [f'{i["id"]} "{i["text"]}"' for i in ag if "done" not in i]
-        raised = [f'{i["id"]} "{" ".join(i["text"].split()[:6])}"' for i in ag if "done" in i]
+        raised = [f'{i["id"]} "{excerpt(i["text"])}"' for i in ag if "done" in i]
         cm = [f'{i["id"]} "{i["text"]}"' for i in items if i["pane"] == "commit"]
         return (f"[BOARD] say: {', '.join(say) or 'none'}; agenda: {', '.join(agenda) or 'none'}"
                 + (f"; raised: {', '.join(raised)}" if raised else "")
                 + (f"; commitments: {', '.join(cm)}" if cm else "")) if say or ag or cm else ""
 
     # --- input
-    def send(self, text, label=None, priority=None, image=None):
-        content = text if not image else [{"type": "text", "text": text}, {"type": "image", "source": {
-            "type": "base64", "media_type": "image/jpeg", "data": __import__("base64").b64encode(image).decode()}}]
-        msg = {"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": content}}
-        if priority:  # "later" = hold until the current turn ends; default injects at the next tool boundary
-            msg["priority"] = priority
-        with self.lock:
-            if self.p.poll() is not None:
+    def send(self, text, label=None):
+        with self.cond:
+            if self.ended:
                 return False
-            self.p.stdin.write(json.dumps(msg) + "\n")
-            self.p.stdin.flush()
+            if text.startswith("[CONTEXT]") and not self.call_context:
+                self.call_context = text.removesuffix(" Reply with the initial agenda.")
+            self._enqueue(Turn(text))
         if label:
             self.out(c("2", f"{now()} {label}"))
         return True
+
+    def _enqueue(self, turn):
+        self.input_seq += 1
+        turn.seq = self.input_seq
+        self.active.queue.append(turn)
+        if self.change and self.change.replacement and self.active is not self.change.replacement and not turn.text:
+            self.change.slices.append(turn)
+        self.cond.notify_all()
+
+    def _writer(self, child):
+        try:
+            while True:
+                with self.cond:
+                    self.cond.wait_for(lambda: child.stopping or child.closed or child.control_message is not None
+                                       or (child.queue and not child.busy))
+                    if child.stopping or child.closed:
+                        return
+                    msg = child.control_message
+                    child.control_message = None
+                    if msg is None:
+                        # One user turn in flight lets its result acknowledge that input, including an Ask.
+                        turn = child.queue[0]
+                        child.busy = True
+                        board = self.board_line() if not turn.text else ""
+                if msg is None:
+                    msg = self._turn_message(turn, board)
+                child.p.stdin.write(json.dumps(msg) + "\n")
+                child.p.stdin.flush()
+        except OSError:
+            with self.cond:
+                self._child_closed(child)
+        finally:
+            try:
+                child.p.stdin.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _turn_message(turn, board):
+        text = "\n".join(t for t in (turn.text or turn.batch, *turn.tail, board) if t)
+        content = text if not turn.image else [{"type": "text", "text": text}, {"type": "image", "source": {
+            "type": "base64", "media_type": "image/jpeg", "data": __import__("base64").b64encode(turn.image).decode()}}]
+        msg = {"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": content}}
+        if turn.priority:
+            msg["priority"] = turn.priority
+        return msg
 
     def ask(self, q, iid="", text=""):
         """The user's direct question: typed in the console, or typed or clicked on the board (about item iid)."""
@@ -1435,7 +1846,6 @@ class Session:
         line = (f'About {iid} "{text}": ' if iid else "") + (q or "more detail, the facts behind it")
         if self.rec["state"] != "recording":  # the board shows it too; the answer must not pretend to have heard the call
             line += " (Muesli is not transcribing right now: nothing new from the call has reached you; say so if they seem to expect it.)"
-        self.answering = True  # the next say items answer it: they stay up longer
         return self.send(f"[USER] {line}", label=f"you asked: {line}")
 
     def send_transcript(self, rows):
@@ -1448,25 +1858,40 @@ class Session:
             self.event("transcript", {"t": r["timestamp_label"], "who": r["speaker"], "text": r["text"]}, log=False)
         self.expire()
         with self.cond:
-            tail, self.pending = self.pending + [self.board_line()], []
+            if self.ended:
+                return False
+            if text:
+                self.transcript.append(text)
+            tail, self.pending = self.pending, []
             screen, self.screen = self.screen, None
-        if screen:
-            tail.append(f"[SCREEN] The meeting window ({screen[0]}) at {now()}, attached.")
-        return self.send((text + "".join("\n" + t for t in tail if t)).strip(), image=screen and screen[1])
+            if screen:
+                tail.append(f"[SCREEN] The meeting window ({screen[0]}) at {now()}, attached.")
+            self._enqueue(Turn(batch=text, tail=tuple(tail), image=screen and screen[1]))
+        return True
 
-    def _ask_after(self, msg, label, n, timeout):
-        """Send a post-meeting request (held until the current turn ends) and wait for its plain-text reply, the n-th."""
-        self.send(msg, label=label, priority="later")
+    def _ask_after(self, msg, label, timeout):
+        """Wait for this wrap-up or packet turn's own reply."""
         with self.cond:
-            self.cond.wait_for(lambda: len(self.post) >= n or self.p.poll() is not None, timeout)
-        return self.post[n - 1] if len(self.post) >= n else ""
+            child = self.active
+            if not self._available(child):
+                return ""
+            marks = tuple(m for m in self.pending if m.startswith("[WRONG]"))
+            self.pending[:] = [m for m in self.pending if not m.startswith("[WRONG]")]
+            turn = Turn(msg, priority="later", tail=marks)
+            self._enqueue(turn)
+            self.out(c("2", f"{now()} {label}"))
+            self.cond.wait_for(lambda: turn.done or child.closed, timeout)
+            if not turn.done and (not child.busy or child.queue[0] is not turn):
+                child.queue.remove(turn)
+                self.pending[:0] = marks
+            return turn.reply
 
     def _wrap(self, ask, label, packets_msg, timeout):
         """The wrap-up and, on a live call, one packet file per lane next to it: (wrapup, {lane: body})."""
-        n, packets = len(self.post), {}
-        wrapup = self._ask_after(ask, label, n + 1, timeout)
+        packets = {}
+        wrapup = self._ask_after(ask, label, timeout)
         if wrapup and self.archive:
-            packets = split_packets(self._ask_after(packets_msg.replace("{user}", USER), "asking for the action packets", n + 2, timeout))
+            packets = split_packets(self._ask_after(packets_msg.replace("{user}", USER), "asking for the action packets", timeout))
             self.archive.parent.mkdir(parents=True, exist_ok=True)
             for lane, body in packets.items():
                 path = self.archive.with_name(f"{self.archive.stem}-packet-{lane}.md")
@@ -1477,32 +1902,40 @@ class Session:
     def checkpoint(self):
         """Wrap Up on the board: the wrap-up and the packets so far, shown for approval while the call goes on (the
         live notes pause while the model writes them). The end of the call writes the final ones."""
-        if self.ended or self.collecting or not self.archive:
-            return False
+        with self.cond:
+            if self.ended or self.stop_asked or self.collecting or not self.archive:
+                return False
+            self.collecting = True
+            self._cancel_switch()
 
         def run():
-            self.collecting = True
             try:
                 w, packets = self._wrap(f"[WRAP-UP SO FAR] {USER} asked for the wrap-up of the call so far; the call is still going. "
                                         "Reply in plain text exactly as for [MEETING ENDED], then go back to following the call.",
                                         "asked for the wrap-up so far", PACKETS_MSG.replace("The call is over.", "The call is still going: cover it so far."), 180)
+                self.event("summary", {"wrapup": w, "packets": packets})
             finally:
-                self.collecting = False
-            self.event("summary", {"wrapup": w, "packets": packets})
+                with self.cond:
+                    self.collecting = False
+                    self.cond.notify_all()
         threading.Thread(target=run, daemon=True).start()
         return True
 
     def finish(self, wrapup=True, timeout=180):
         packets = {}
-        if self.p.poll() is None and wrapup:
+        with self.cond:
             self.ended = True
+            self._cancel_switch()
+            child = self.active
+            self.cond.wait_for(lambda: not self.collecting)
+        if wrapup:
             self.wrapup, packets = self._wrap("[MEETING ENDED] Give the wrap-up now.", "meeting ended, asking for the wrap-up", PACKETS_MSG, timeout)
-        try:
-            with self.lock:
-                self.p.stdin.close()
-            self.p.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            self.p.terminate()
+        self._stop_child(child, timeout)
+        with self.cond:
+            children = list(self.children)
+        for other in children:
+            if other is not child:
+                other.reader.join(timeout=5)
         self.stderr.close()
         if self.wrapup and self.archive:
             self.archive.parent.mkdir(parents=True, exist_ok=True)
@@ -1510,15 +1943,35 @@ class Session:
             self.out(c("2", f"{now()} wrap-up archived: {self.archive}"))
             if getattr(self, "heard", False):  # a call no transcript reached has nothing for the source of truth
                 after_call(self.archive, self.out)
-        usage = openrouter_usage(self.openrouter_key) if self.openrouter_key else None
-        cost = f"est. ${self.cost:.3f}"
-        if usage is not None and self.openrouter_start is not None:
-            cost = f"OpenRouter ${usage - self.openrouter_start:.3f} (usage can lag about a minute)"
-        self.out(c("2", f"{now()} done: {self.turns} turns, {cost}; resume with: cd {self.cwd} && claude --resume {self.session_id}"))
+        costs = []
+        if any(child.provider == "openrouter" for child in children):
+            usage = openrouter_usage(self.openrouter_key)
+            estimate = sum(child.cost for child in children if child.provider == "openrouter")
+            costs.append(f"OpenRouter ${usage - self.openrouter_start:.3f} (usage can lag about a minute)"
+                         if usage is not None and self.openrouter_start is not None else f"OpenRouter est. ${estimate:.3f}")
+        if any(child.provider == "anthropic" for child in children):
+            estimate = sum(child.cost for child in children if child.provider == "anthropic")
+            costs.append(f"est. ${estimate:.3f}")
+        turns = sum(child.turns for child in children)
+        last = next((child for child in reversed(children) if child.session_id), None)
+        self.out(c("2", f"{now()} done: {turns} turns, {', '.join(costs)}; resume with: {self._resume(last)}"))
         saved = bool(self.wrapup and self.archive)  # the board's last word: it shows the wrap-up and packets, End just closes it
         self.set_rec("done", saved=saved, **({"wrapup": self.wrapup, "packets": packets} if saved else {}))
         self.items_log.close()
         time.sleep(1.5)  # ponytail: time for the event stream to deliver it before the process (and its server) exits
+
+    def _resume(self, child):
+        if child is None:
+            return "unavailable"
+        env = ""
+        if child.provider == "openrouter":
+            overrides = openrouter_env(child.model, "")
+            del overrides["ANTHROPIC_AUTH_TOKEN"]
+            # Read the key at resume time without logging it or executing the key file.
+            read_key = f"import pathlib, re, sys; print(re.search({OPENROUTER_KEY_PATTERN!r}, pathlib.Path(sys.argv[1]).read_text())[1])"
+            key = '"${OPENROUTER_API_KEY:-$(python3 -c ' + shlex.join([read_key, str(openrouter_keyfile())]) + ')}"'
+            env = " ".join(f"{k}={shlex.quote(v)}" for k, v in overrides.items()) + f" ANTHROPIC_AUTH_TOKEN={key} "
+        return f"cd {shlex.quote(str(self.cwd))} && {env}claude --resume {shlex.quote(child.session_id)}"
 
 
 def typed_input(session):
@@ -1759,9 +2212,8 @@ def main():
                         session.pending.append(f"[UPDATE] What {USER} and their agent sessions said since your last look, newest last:\n" + upd)
                     session.out(c("2", f"{now()} update from the agent sessions: {upd.count(chr(10)) + 1} lines"))
             if not rows:  # a quiet poll: after STALL_S the board says the transcript has stopped
-                if chatty and not session.send_transcript([]):  # chat news goes out without waiting for speech
-                    print(c("31", f"{now()} claude exited (code {session.p.returncode}); see logs/{name}.stderr.log"))
-                    return 1
+                if chatty:  # chat news goes out without waiting for speech
+                    session.send_transcript([])
                 if time.time() - last_row > STALL_S:
                     session.set_rec("stalled")
                 continue
@@ -1781,9 +2233,7 @@ def main():
             rows = echo.keep(rows)
             if not rows:  # every line was the mic hearing the speakers
                 continue
-            if not session.send_transcript(rows):
-                print(c("31", f"{now()} claude exited (code {session.p.returncode}); see logs/{name}.stderr.log"))
-                return 1
+            session.send_transcript(rows)
         session.set_rec("ended")
         session.finish()
     except KeyboardInterrupt:  # Ctrl-C: no wrap-up; End on the board or Stop in the menu during a call: wrap up what it heard
