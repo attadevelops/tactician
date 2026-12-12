@@ -12,24 +12,42 @@ label = "Gemini 4 Hydrogen"
 note = "Sonnet-level, cheaper; intel 54; $1.5/$7.5"
 
 [[openrouter]]
+accept = 1.0
+accept_tested = "2026-12-11"
 id = "moonshotai/kimi-k3.1-pro"
 label = "Kimi K3.1 Pro"
 note = "best value, open weights; intel 47; $0.25/$8.1"
 
 [[openrouter]]
+accept = 0.95
+accept_tested = "2026-12-11"
 id = "minimax/minimax-m4"
 label = "MiniMax M4"
 note = "fast, cheap; intel 47; $0.8/$3.1"
 
 [[openrouter]]
+accept = 0.9
+accept_tested = "2026-12-11"
 id = "qwen/qwen4-max"
 label = "Qwen4 Max"
 note = "intel 43; $1.43/$4.28"
 
 [[openrouter]]
+accept = 0.925
+accept_tested = "2026-12-11"
 id = "z-ai/glm-5.4"
 label = "GLM-5.4"
 note = "open weights; intel 42; $1.4/$4.4"
+
+[[openrouter]]
+id = "deepseek/deepseek-v4-pro"
+label = "DeepSeek V4 Pro"
+note = "open weights; $0.35/$1.51"
+
+[[openrouter]]
+id = "deepseek/deepseek-v4.1-flash"
+label = "DeepSeek V4.1 Flash"
+note = "open weights, cheapest; $0.05/$0.48"
 
 # Add IDs from the Codex catalog here to narrow the picker to a shortlist.
 [[codex]]

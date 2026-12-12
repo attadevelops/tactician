@@ -342,7 +342,7 @@ with patch.object(la, "CODEX_BIN", None), patch.dict(os.environ, {
     shortlist = json.load(urllib.request.urlopen(url + models_url, timeout=2))["openrouter"]
     assert [m["id"] for m in shortlist] == [
         "google/gemini-4-neon", "google/gemini-4-hydrogen", "moonshotai/kimi-k3.1-pro",
-        "minimax/minimax-m4", "qwen/qwen4-max", "z-ai/glm-5.4",
+        "minimax/minimax-m4", "qwen/qwen4-max", "z-ai/glm-5.4", "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash",
     ] and all(m["label"] and m["note"] for m in shortlist)
     ranked = tmp / "ranked.toml"
     ranked.write_text("""[[anthropic]]
