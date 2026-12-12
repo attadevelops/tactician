@@ -181,12 +181,19 @@ OpenRouter options appear when `OPENROUTER_API_KEY` is set or the key is in `~/s
 model…** to enter a model ID. You can also start there with `--provider openrouter --model <model id>`. OpenRouter receives
 the transcript and any screens or project context the model is given. The run log reports the key's usage since the first
 OpenRouter start when usage is available.
-The board shows cumulative call spend alongside the active OpenRouter model, with `~` marking an estimate.
+The board labels metered spend as `this call` and keeps it visible across model switches. A `~` marks an estimate.
 Codex appears when the CLI is on PATH and signed in to ChatGPT. Start with `--provider codex` and optionally `--model <id>`.
 The picker reads the Codex model catalog and accepts a custom ID. Edit `models.toml` to narrow the shortlist.
 Switches to, from, or between Codex models use a handoff. Codex runs read-only with no approvals and reports subscription usage.
 
 ## Evals
+
+During Retry, the picker ranks tested models across providers by how often they helped with benign but sensitive
+meeting requests. Untested models follow them. Run `python3 evals/refusal_probe.py --dry-run` for the plan and
+estimated OpenRouter cost, then `python3 evals/refusal_probe.py --write` to run and publish scores to `models.toml`.
+Haiku gives full credit to helpful answers and half credit to partial answers. Detailed results stay under
+`~/.tactician/evals/` (or `$TACTICIAN_HOME/evals/`). Use `--models` with provider names or provider-qualified IDs
+such as `anthropic/sonnet codex/default` to target a subset.
 
 - `python3 evals/judge.py ~/.tactician/logs/<run>.md [--eval FILE] [--model sonnet] [--dry-run]`: one headless Claude
   session grades every note (verdict; correct, useful and sayable 0-2, where sayable includes the register for whoever

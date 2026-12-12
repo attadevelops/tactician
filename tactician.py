@@ -944,11 +944,15 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlsplit(self.path)
         if path.path == "/models":
-            token = urllib.parse.parse_qs(path.query).get("token", [""])[0]
+            query = urllib.parse.parse_qs(path.query)
+            token = query.get("token", [""])[0]
             if not secrets.compare_digest(token.encode(), self.token.encode()):
                 self.send_error(403)
                 return
-            body = json.dumps(model_choices()).encode()
+            choices = model_choices()
+            if query.get("view") == ["picker"]:
+                choices = {"normal": choices, "retry": retry_model_choices(choices)}
+            body = json.dumps(choices).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -1109,17 +1113,25 @@ def model_shortlist(provider):
         and all(isinstance(m.get(k, ""), str) for k in ("label", "note")) for m in models
     ):
         return []
-    return [{"id": m["id"], "label": m.get("label", m["id"]), "note": m.get("note", "")} for m in models]
+    return [{"id": m["id"], "label": m.get("label", m["id"] or "Configured default"), "note": m.get("note", ""),
+             "accept": m["accept"] if type(m.get("accept")) in (int, float) and 0 <= m["accept"] <= 1 else None}
+            for m in models]
 
 
 def model_choices():
-    choices = {"anthropic": [{"id": m, "label": m.capitalize()} for m in CLAUDE_MODELS]}
+    scores = {m["id"]: m["accept"] for m in model_shortlist("anthropic")}
+    choices = {"anthropic": [{"id": m, "label": m.capitalize(), "accept": scores.get(m)} for m in CLAUDE_MODELS]}
     if openrouter_key():
         choices["openrouter"] = model_shortlist("openrouter")
     codex = codex_models()
     if codex is not None:
         choices["codex"] = codex
     return choices
+
+
+def retry_model_choices(choices):
+    models = [{"provider": provider, **m} for provider, group in choices.items() for m in group]
+    return sorted(models, key=lambda m: -1 if m["accept"] is None else m["accept"], reverse=True)
 
 
 def codex_process(cwd, stderr):
@@ -1172,7 +1184,8 @@ def codex_models():
     if not CODEX_BIN:
         return None
     shortlist = model_shortlist("codex")
-    default = next((m for m in shortlist if not m["id"]), {"id": "", "label": "Configured default"})
+    default = next((m for m in shortlist if not m["id"]), {"id": "", "label": "Configured default", "accept": None})
+    scores = {m["id"]: m["accept"] for m in model_shortlist("codex_scores")}
     models = {}
     try:
         with codex_process("/private/tmp", subprocess.DEVNULL) as p:
@@ -1182,7 +1195,8 @@ def codex_models():
                         page = request("model/list", modelProvider="openai")
                         while True:
                             for m in page.get("data", []):
-                                models[m["model"]] = {"id": m["model"], "label": m["displayName"]}
+                                models[m["model"]] = {"id": m["model"], "label": m["displayName"],
+                                                      "accept": scores.get(m["model"])}
                             cursor = page.get("nextCursor")
                             if not cursor:
                                 break
@@ -1255,14 +1269,16 @@ def openrouter_prices(model):
                 return rates
         except (InvalidOperation, TypeError, ValueError):
             pass
-    for entry in model_shortlist("openrouter"):
-        if entry["id"] == model:
-            match = re.search(r"\$(\d+(?:\.\d+)?)\s*/\s*\$(\d+(?:\.\d+)?)", entry["note"])
-            if match:
-                prompt, completion = (Decimal(price) / 1_000_000 for price in match.groups())
-                # shortcut: notes price all input at the prompt rate, use catalog rates for cache-specific pricing.
-                return prompt, completion, prompt, prompt
-    return None
+    note = next((m["note"] for m in model_shortlist("openrouter") if m["id"] == model), "")
+    return openrouter_note_prices(note)
+
+
+def openrouter_note_prices(note):
+    match = re.search(r"\$(\d+(?:\.\d+)?)\s*/\s*\$(\d+(?:\.\d+)?)", note)
+    if match:
+        prompt, completion = (Decimal(price) / 1_000_000 for price in match.groups())
+        # shortcut: notes price all input at the prompt rate, use catalog rates for cache-specific pricing.
+        return prompt, completion, prompt, prompt
 
 
 def openrouter_turn_cost(usage, prices):

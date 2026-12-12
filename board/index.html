@@ -416,7 +416,7 @@
       <h2>Say</h2>
       <form id="model-picker" hidden>
         <span id="model-current"></span>
-        <span id="model-spend" title="OpenRouter spend"></span>
+        <span id="model-spend" title="Total metered spend for this call"></span>
         <select id="model-select" aria-label="Switch model" disabled></select>
         <span id="model-custom" hidden><input id="model-id" aria-label="OpenRouter model ID" placeholder="OpenRouter model ID" maxlength="250" autocomplete="off" spellcheck="false"> <button type="submit">Switch</button></span>
         <button type="button" id="model-cancel" hidden>Cancel retry</button>
@@ -471,7 +471,7 @@
   let epoch = 0, queue = [], batchTimer = 0, agSig = '', fitAt = 0, tieBreak = 0;
   let rec = 'recording';   // Muesli's state as the server last said; a server that never says (the prototype) shows no banner
   let linkUp = true, lastAt = Date.now(), lastEventAt = 0, U = 1, picked = null, askingAt = 0, askFailAt = 0, heard = NaN;
-  let modelState, modelsReady = false, retryItem = null;
+  let modelState, modelOptions, retryItem = null;
 
   const two = (n) => String(n).padStart(2, '0');
   const hms = (d) => two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
@@ -541,34 +541,50 @@
     modelState = e;
     modelPicker.hidden = false;
     modelCurrent.textContent = e.model + ' · ' + e.provider + (e.available ? '' : ' (unavailable)');
-    modelSpend.textContent = e.spend || '';
+    modelSpend.textContent = e.spend ? 'this call ' + e.spend : '';
     modelStatus.textContent = e.switching ? 'Switching to ' + e.switching + '…' : e.error || '';
-    const disabled = !modelsReady || !!e.switching || rec === 'ended' || rec === 'done';
+    const disabled = !modelOptions || !!e.switching || rec === 'ended' || rec === 'done';
     modelSelect.disabled = modelId.disabled = modelCustom.querySelector('button').disabled = disabled;
     retryBtn.disabled = disabled;
   }
 
   function loadModels() {
-    fetch('/models?token=' + encodeURIComponent(TOKEN))
+    fetch('/models?view=picker&token=' + encodeURIComponent(TOKEN))
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then((groups) => {
-        modelSelect.replaceChildren(new Option('Switch model…', ''));
-        const names = { anthropic: 'Anthropic', openrouter: 'OpenRouter', codex: 'Codex' };
-        for (const [provider, models] of Object.entries(groups)) {
-          const group = document.createElement('optgroup');
-          group.label = names[provider] || provider;
-          for (const m of models) {
-            group.append(new Option(m.label + (m.note ? ' — ' + m.note : ''), JSON.stringify([provider, m.id])));
-          }
-          if (provider === 'openrouter' || provider === 'codex') {
-            group.append(new Option('Other ' + names[provider] + ' model…', 'custom-' + provider));
-          }
-          modelSelect.append(group);
-        }
-        modelsReady = true;
+      .then((options) => {
+        modelOptions = options;
+        renderModels();
         if (modelState) setModel(modelState);
       })
       .catch(() => { if (modelState && !modelState.switching) modelStatus.textContent = 'Could not load models'; });
+  }
+
+  function renderModels() {
+    const names = { anthropic: 'Anthropic', openrouter: 'OpenRouter', codex: 'Codex' };
+    const custom = (provider) => new Option('Other ' + names[provider] + ' model…', 'custom-' + provider);
+    const action = retryItem ? 'Retry on another model' : 'Switch model';
+    modelSelect.setAttribute('aria-label', action);
+    modelSelect.replaceChildren(new Option(action + '…', ''));
+    if (retryItem) {
+      for (const m of modelOptions.retry) {
+        const score = m.accept === null ? '' : ' · accepts ' + Math.round(m.accept * 100) + '%';
+        const label = m.label + score + ' (' + names[m.provider] + ')' + (m.note ? ' — ' + m.note : '');
+        modelSelect.append(new Option(label, JSON.stringify([m.provider, m.id])));
+      }
+      for (const provider of ['openrouter', 'codex']) {
+        if (provider in modelOptions.normal) modelSelect.append(custom(provider));
+      }
+      return;
+    }
+    for (const [provider, models] of Object.entries(modelOptions.normal)) {
+      const group = document.createElement('optgroup');
+      group.label = names[provider] || provider;
+      for (const m of models) {
+        group.append(new Option(m.label + (m.note ? ' — ' + m.note : ''), JSON.stringify([provider, m.id])));
+      }
+      if (provider === 'openrouter' || provider === 'codex') group.append(custom(provider));
+      modelSelect.append(group);
+    }
   }
 
   function switchModel(provider, model) {
@@ -590,8 +606,7 @@
     if (!retryItem) return;
     retryItem = null;
     modelCancel.hidden = true;
-    modelSelect.options[0].textContent = 'Switch model…';
-    modelSelect.value = '';
+    renderModels();
     modelCustom.hidden = true;
   }
 
@@ -599,8 +614,8 @@
     if (!s?.retryable || s.phase !== 'live' || modelSelect.disabled) return;
     closeAsk();
     retryItem = s;
-    modelSelect.value = modelId.value = '';
-    modelSelect.options[0].textContent = 'Retry on another model…';
+    modelId.value = '';
+    renderModels();
     modelCustom.hidden = true;
     modelCancel.hidden = false;
     modelSelect.focus();
@@ -645,7 +660,7 @@
     clearTimeout(batchTimer); batchTimer = 0; queue = [];
     clearBoard();
     linkUp = true; lastAt = Date.now();
-    if (!modelsReady && !modelPicker.hidden) loadModels();
+    if (!modelOptions && !modelPicker.hidden) loadModels();
   };
   es.onerror = () => { linkUp = false; };          // EventSource retries by itself
   es.addEventListener('ping', () => { linkUp = true; lastAt = Date.now(); });   // the server's heartbeat in a quiet stretch

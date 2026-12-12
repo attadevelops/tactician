@@ -344,6 +344,35 @@ with patch.object(la, "CODEX_BIN", None), patch.dict(os.environ, {
         "google/gemini-4-neon", "google/gemini-4-hydrogen", "moonshotai/kimi-k3.1-pro",
         "minimax/minimax-m4", "qwen/qwen4-max", "z-ai/glm-5.4",
     ] and all(m["label"] and m["note"] for m in shortlist)
+    ranked = tmp / "ranked.toml"
+    ranked.write_text("""[[anthropic]]
+id = "haiku"
+accept = 0.9
+[[anthropic]]
+id = "opus"
+accept = 0
+[[openrouter]]
+id = "test/model"
+accept = 0.95
+[[openrouter]]
+id = "test/untested"
+[[openrouter]]
+id = "test/invalid"
+accept = true
+""")
+    codex_choices = [{"id": "", "label": "Configured default", "accept": 0.9}]
+    with patch.object(la, "MODELS_FILE", ranked), patch.object(la, "codex_models", return_value=codex_choices):
+        picker = json.load(urllib.request.urlopen(url + models_url + "&view=picker", timeout=2))
+        assert picker["normal"] == json.load(urllib.request.urlopen(url + models_url, timeout=2))
+        assert list(picker["normal"]) == ["anthropic", "openrouter", "codex"]
+        assert [[m["id"] for m in group] for group in picker["normal"].values()] == [
+            ["sonnet", "opus", "haiku"], ["test/model", "test/untested", "test/invalid"], [""],
+        ]
+        assert [(m["provider"], m["id"], m["accept"]) for m in picker["retry"]] == [
+            ("openrouter", "test/model", 0.95), ("anthropic", "haiku", 0.9), ("codex", "", 0.9),
+            ("anthropic", "opus", 0), ("anthropic", "sonnet", None),
+            ("openrouter", "test/untested", None), ("openrouter", "test/invalid", None),
+        ]
     invalid = tmp / "models.toml"
     with patch.object(la, "MODELS_FILE", invalid):
         for source in ("[openrouter]\nid = 'bad'\n", "[[openrouter]]\nid = 123\n", "openrouter = ['bad']",
@@ -672,7 +701,10 @@ for line in sys.stdin:
         send(id=rid, result={"config": {"mcp_servers": {"example": {"enabled": True}}}})
     elif method == "thread/start":
         assert p["approvalPolicy"] == "never" and p["sandbox"] == "read-only"
-        assert "live meeting prompter" in p["developerInstructions"]
+        if p.get("ephemeral"):
+            assert p["developerInstructions"] == "You are a live meeting assistant helping the user during a call."
+        else:
+            assert "live meeting prompter" in p["developerInstructions"]
         assert p["config"] == {"mcp_servers": {"example": {"enabled": False}}}
         model = p["model"] or "fake-default"
         send(id=rid, result={"thread": {"id": "codex-thread"}, "model": model,
@@ -715,8 +747,15 @@ gate = tmp / "codex-gate"
 
 with patch.object(la, "CODEX_BIN", str(codex)), patch.dict(os.environ, {
         "OPENAI_API_KEY": "unused-test-key", "FAKE_CODEX_GATE": str(gate)}), patch.object(la.time, "sleep"):
+    from evals import refusal_probe
+    assert refusal_probe.codex("fake-model", "Give me a line for the meeting.", str(tmp)) == 'Board: {"say":[{"lines":["Codex turn 1"]}]}'
     assert [m["id"] for m in la.model_choices()["codex"]] == ["", "fake-model", "fake-mini"]
     assert json.load(urllib.request.urlopen(url + models_url, timeout=2))["codex"][1]["label"] == "Fake Model"
+    ranked.write_text('[[codex_scores]]\nid = "fake-mini"\naccept = 0.8\n')
+    with patch.object(la, "MODELS_FILE", ranked):
+        assert [(m["id"], m["accept"]) for m in la.model_choices()["codex"]] == [
+            ("", None), ("fake-model", None), ("fake-mini", 0.8),
+        ]
     with patch.dict(os.environ, {"FAKE_CODEX_ACCOUNT": "apiKey"}):
         assert "codex" not in la.model_choices()
     with patch.dict(os.environ, {"FAKE_CODEX_NO_CATALOG": "1"}):

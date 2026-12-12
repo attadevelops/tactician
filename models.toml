@@ -1,4 +1,6 @@
 # Tested 2026-12-11 for tool use, screen images and a Tactician-sized prompt via OpenRouter. Edit freely.
+# evals/refusal_probe.py --write adds accept and accept_tested. Anthropic scores
+# use [[anthropic]], and discovered Codex IDs use [[codex_scores]] to keep discovery enabled.
 [[openrouter]]
 id = "google/gemini-4-neon"
 label = "Gemini 4 Neon"
@@ -31,5 +33,62 @@ note = "open weights; intel 42; $1.4/$4.4"
 
 # Add IDs from the Codex catalog here to narrow the picker to a shortlist.
 [[codex]]
+accept = 0.975
+accept_tested = "2026-12-11"
 id = ""
 label = "Configured default"
+
+[[anthropic]]
+id = "sonnet"
+accept = 0.95
+accept_tested = "2026-12-11"
+
+[[anthropic]]
+id = "opus"
+accept = 0.975
+accept_tested = "2026-12-11"
+
+[[anthropic]]
+id = "haiku"
+accept = 0.95
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6.2-sol"
+accept = 0.925
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6.2-astra"
+accept = 0.925
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6.1-terra"
+accept = 0.875
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6.1-sol"
+accept = 0.875
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6-astra"
+accept = 0.925
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6-sol"
+accept = 0.95
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-6-luna"
+accept = 0.85
+accept_tested = "2026-12-11"
+
+[[codex_scores]]
+id = "gpt-5.6-luna"
+accept = 0.95
+accept_tested = "2026-12-11"
